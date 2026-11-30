@@ -338,7 +338,8 @@ def list_labels(run_id: int, db: Session = Depends(get_db), user: AppUser = Depe
 @router.get("/config")
 def get_config(run_id: int, db: Session = Depends(get_db), user: AppUser = Depends(_current_user)):
     """Generator/spray-mode config metadata for the step that produced this run's
-    GeoPackage (generatorMode, sprayMode, levels, thresholds). A static
+    GeoPackage (generatorMode, sprayMode, sprayMetric, levels, thresholds;
+    sprayMetric 'area' makes the thresholds weed percentages). A static
     'source_geopackage' node has no such fields — its config_schema has none of
     these keys, so every value here comes back null."""
     step, _port_name, step_type_key = _find_gpkg_producing_node(run_id, db, user)
@@ -355,6 +356,7 @@ def get_config(run_id: int, db: Session = Depends(get_db), user: AppUser = Depen
     return {
         "generatorMode": cfg.get("generator_mode", default("generator_mode")),
         "sprayMode": cfg.get("spray_mode", default("spray_mode")),
+        "sprayMetric": cfg.get("spray_metric", default("spray_metric")),
         "levels": cfg.get("spray_levels", default("spray_levels")),
         "thresholds": cfg.get("spray_thresholds", default("spray_thresholds")),
     }

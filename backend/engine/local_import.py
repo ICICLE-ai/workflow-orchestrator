@@ -201,7 +201,11 @@ def create_run(db: Session, user, template, report: dict, zf: zipfile.ZipFile) -
         # every wired input resolved to the upstream output (what
         # workflows._resolve_inputs records on the platform). This is what lets
         # a design-time panel such as Visualization open on the run's results.
-        for nid, node in nodes.items():
+        # Upstream first, so a source node's outputs exist before anything
+        # downstream of it resolves its wires.
+        from engine.workflows import source_outputs
+        for nid in _upstream_first(nodes, report.get("edges") or []):
+            node = nodes[nid]
             config = dict(node.default_config or {})
             for edge in report.get("edges") or []:
                 if str(edge.get("to")) != nid or not edge.get("to_port"):
@@ -213,6 +217,16 @@ def create_run(db: Session, user, template, report: dict, zf: zipfile.ZipFile) -
                     config[edge["to_port"]] = next(iter(src.values()))
 
             step = steps.get(nid)
+            if step and step.get("kind") == "source":
+                # The runner reports no outputs for a source (an image folder,
+                # a model, a design-time step like smart_labeler): expose its
+                # configured path on its ports as workflows._source_node_outputs
+                # does, or every wire it feeds resolves to nothing.
+                port_names = [p.port_name for p in db.query(StepTypePort).filter(
+                    StepTypePort.step_type_key == node.step_type_key,
+                    StepTypePort.direction == "output",
+                ).all()]
+                outputs[nid] = source_outputs(node.default_config, config, port_names)
             # Not in the report: the run stopped before reaching it.
             step_status = _STEP_STATUS.get(str((step or {}).get("status")), "pending") if step else "pending"
             row = RunStep(
@@ -254,6 +268,24 @@ def create_run(db: Session, user, template, report: dict, zf: zipfile.ZipFile) -
         shutil.rmtree(run_dir(run.run_id), ignore_errors=True)
         raise
     return run
+
+
+def _upstream_first(nodes: dict, edges: list) -> list[str]:
+    """Node ids ordered so each comes after everything wired into it. Anything
+    left over (a cycle, which the platform refuses anyway) goes last as-is."""
+    incoming = {nid: set() for nid in nodes}
+    for edge in edges:
+        src, dst = str(edge.get("from")), str(edge.get("to"))
+        if src in nodes and dst in nodes:
+            incoming[dst].add(src)
+    order: list[str] = []
+    while len(order) < len(nodes):
+        ready = [nid for nid in nodes if nid not in order and incoming[nid] <= set(order)]
+        if not ready:
+            order += [nid for nid in nodes if nid not in order]
+            break
+        order += ready
+    return order
 
 
 def _unpack(run_id: int, zf: zipfile.ZipFile) -> None:
