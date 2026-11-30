@@ -108,6 +108,7 @@ The detections JSON can also be the Workflow Studio segmentation format, `{"anno
 | `--spray-metric` | `count` | `count` (v1): detections per cell. `area`: share of the cell covered by `weed_patches`. Use `area` for patch-like targets and overlapping imagery, where counting points counts the same patch once per frame |
 | `--min-weed-percent` | `1` | `area` + `binary`: spray a cell from this weed % up |
 | `--spray-thresholds` | — | Now floats; in `area` mode they are weed % per band |
+| `--weed-patches` | `auto` | Build `weed_patches` (and per-cell `weed_area_m2`/`weed_fraction`). `auto`: only with `--spray-metric area`, because merging thousands of segmentation polygons is slow. `on` forces it for count runs |
 | `--patch-merge` | `vote` | `vote`: ground is weed if at least `--vote-threshold` of the images covering it detected weed there. `union`: anything any image detected |
 | `--vote-threshold` | `0.5` | Share of covering images that must agree |
 
@@ -116,7 +117,7 @@ Extra layers when polygons are present:
 | Layer | Geometry | Columns |
 |---|---|---|
 | `detection_polygons` | Polygon | One per detection per image: `source_img`, `score`, `class`, `method`, `area_m2` |
-| `weed_patches` | Polygon | Merged patches after voting: `area_m2` |
+| `weed_patches` | Polygon | Merged patches after voting: `area_m2` (only when patches are built, see `--weed-patches`) |
 
 `spray_zones` gains `weed_area_m2` and `weed_fraction` columns.
 
