@@ -71,6 +71,7 @@ import math
 import os
 import re
 import sys
+import time
 from collections import defaultdict
 from datetime import datetime
 
@@ -468,10 +469,11 @@ def resolve_image(name, path, csv_row, fn_fields, args):
             exif = read_exif(path)
         except Exception as e:  # unreadable image
             meta.notes.append(f"image unreadable: {e}")
-        try:
-            xmp = interpret_xmp(read_xmp(path))
-        except OSError:
-            xmp = {}
+        if "xmp" in args.metadata_priority:  # skip reading up to 2 MB per image when unused
+            try:
+                xmp = interpret_xmp(read_xmp(path))
+            except OSError:
+                xmp = {}
     exif_c = {k: (exif[k], f"exif:{k}") for k in ("lat", "lon", "yaw", "timestamp")
               if exif.get(k) is not None}
     if "yaw" in exif_c:
@@ -1022,6 +1024,10 @@ def parse_args(argv=None):
     q.add_argument("--patch-merge", choices=["vote", "union"], default="vote",
                    help="How overlapping frames' polygons become weed_patches: vote (default) keeps ground "
                         "that most covering images call weed; union keeps anything any image called weed")
+    q.add_argument("--weed-patches", choices=["auto", "on", "off"], default="auto",
+                   help="Build the merged weed_patches layer (and weed_area_m2/weed_fraction per cell). "
+                        "auto (default): only with --spray-metric area, since merging many segmentation "
+                        "polygons can be slow")
     q.add_argument("--vote-threshold", type=float, default=0.5,
                    help="vote mode: share of covering images that must agree (default 0.5)")
     q.add_argument("--min-weed-percent", type=float, default=1.0,
@@ -1092,7 +1098,11 @@ def main(argv=None):
         names |= set(image_index) | set(csv_rows)
 
     metas, missing_images = {}, []
-    for name in sorted(names):
+    t0, todo = time.time(), sorted(names)
+    print(f"Reading metadata for {len(todo)} image(s) ({len(image_index)} found under --imagedir)", flush=True)
+    for i, name in enumerate(todo, 1):
+        if i % 250 == 0:
+            print(f"  ... {i}/{len(todo)} images ({time.time() - t0:.0f}s)", flush=True)
         path = image_index.get(name)
         row = csv_rows.get(name)
         if path is None and row is None:
@@ -1101,6 +1111,7 @@ def main(argv=None):
             continue
         fn = parse_filename(name, args.filename_regex_c, args.filename_timestamp_format)
         metas[name] = resolve_image(name, path, row, fn, args)
+    print(f"Read metadata in {time.time() - t0:.0f}s", flush=True)
 
     if args.yaw_from_track:
         fill_yaw_from_track(list(metas.values()))
@@ -1191,7 +1202,8 @@ def main(argv=None):
     if polys_utm is not None:
         import shapely
         polys_utm["geometry"] = [shapely.make_valid(g).buffer(0) for g in polys_utm.geometry]
-    if polys_utm is None:
+    want_patches = args.weed_patches == "on" or (args.weed_patches == "auto" and args.spray_metric == "area")
+    if polys_utm is None or not want_patches:
         weed_union = None
     elif args.patch_merge == "vote":
         fps_utm = gpd.GeoSeries([f["geometry"] for f in footprints], crs=OUT_CRS).to_crs(utm) if footprints else []
@@ -1200,6 +1212,8 @@ def main(argv=None):
                                         args.vote_threshold)
     else:
         weed_union = unary_union(list(polys_utm.geometry))
+    if weed_union is not None:
+        print(f"Merged {len(polys_utm)} detection polygon(s) into weed patches", flush=True)
     if args.spray_metric == "area" and weed_union is None:
         raise SystemExit("--spray-metric area needs polygon detections ('points' or 'segmentation')")
     boundary_utm, boundary_src = build_boundary(args, points, footprints, utm)
@@ -1264,9 +1278,12 @@ def main(argv=None):
     if polys:
         gdf_polys = gpd.GeoDataFrame(polys, geometry="geometry", crs=OUT_CRS)
         gdf_polys["area_m2"] = polys_utm.geometry.area.round(3).values
-        merged = [g for g in (getattr(weed_union, "geoms", None) or [weed_union])]
-        gdf_patches = out([{"geometry": g, "area_m2": round(g.area, 3)} for g in merged if not g.is_empty],
-                          ["geometry", "area_m2"])
+        if weed_union is not None:
+            merged = [g for g in (getattr(weed_union, "geoms", None) or [weed_union])]
+            gdf_patches = out([{"geometry": g, "area_m2": round(g.area, 3)} for g in merged if not g.is_empty],
+                              ["geometry", "area_m2"])
+        else:
+            gdf_patches = None
     else:
         gdf_polys = gdf_patches = None
     gdf_points = gpd.GeoDataFrame(points, geometry="geometry", crs=OUT_CRS) if points \
@@ -1289,6 +1306,7 @@ def main(argv=None):
     gdf_fp.to_file(gpkg_path, layer="image_footprints", driver="GPKG")
     if gdf_polys is not None:
         gdf_polys.to_file(gpkg_path, layer="detection_polygons", driver="GPKG")
+    if gdf_patches is not None:
         gdf_patches.to_file(gpkg_path, layer="weed_patches", driver="GPKG")
     write_report(os.path.join(args.outdir, "geolocation_report.csv"), metas.values(), det_counts)
 
@@ -1304,8 +1322,9 @@ def main(argv=None):
     print(f"  no_spray_area    : {len(gdf_nospray)} polygon(s)")
     print(f"  image_footprints : {len(gdf_fp)} polygon(s)")
     if gdf_polys is not None:
-        print(f"  detection_polygons: {len(gdf_polys)} polygon(s); weed_patches: {len(gdf_patches)} "
-              f"merged, {weed_union.area:.1f} m2")
+        print(f"  detection_polygons: {len(gdf_polys)} polygon(s)")
+    if gdf_patches is not None:
+        print(f"  weed_patches     : {len(gdf_patches)} merged, {weed_union.area:.1f} m2")
     print(f"  geolocation      : " + ", ".join(f"{k}={v}" for k, v in sorted(methods.items())))
     if assumed_yaw:
         warn(f"{assumed_yaw} image(s) had no yaw; 0 (image top = north) was assumed -- "
