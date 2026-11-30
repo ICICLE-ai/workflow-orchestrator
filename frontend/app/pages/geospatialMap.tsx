@@ -2,9 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentType } from "react";
 import {
   Group, Select, Text, Loader, Stack, Paper, ScrollArea, Badge, UnstyledButton,
-  Checkbox, Anchor, Divider,
+  Checkbox, Anchor, Divider, Menu,
 } from "@mantine/core";
-import { IconDownload } from "@tabler/icons-react";
+import { IconChevronDown, IconDownload } from "@tabler/icons-react";
 import type { StepPanelProps } from "./types";
 import { apiFetch, BACKEND_URL } from "../lib/api";
 import { resolveWiredLocation } from "../lib/tapis";
@@ -31,14 +31,22 @@ import "leaflet/dist/leaflet.css";
 
 // This panel renders every layer in a GeoPackage — server-side conversion via
 // backend/geospatial.py (GeoPackage -> GeoJSON, GDAL/OGR). It applies special
-// styling/legend treatment to three layer names the 'geospatial' step's
-// GeoPackage is documented to produce (from drone detection results + source
-// imagery EXIF GPS):
+// styling/legend treatment to the layer names the 'geospatial' step's
+// GeoPackage is documented to produce (jobs/generate_geopackage; from drone
+// detection results + per-image camera metadata):
 //   - detections    : point layer, one point per detected object
 //   - spray_zones   : polygon grid layer, one cell per grid square, with a
 //                     spray decision (binary or custom banded) based on
-//                     detection counts
-//   - farm_boundary : polygon layer, convex hull of all image locations
+//                     detection counts, or weed area % (spray_metric=area)
+//   - farm_boundary : polygon layer — the detections' convex hull (v1
+//                     default), the image footprints' outline, or a file
+//   v2 additions:
+//   - spray_area / no_spray_area : the sprayed cells dissolved per decision,
+//                     and the boundary minus them
+//   - image_footprints : ground outline of every image (hidden by default)
+//   - detection_polygons / weed_patches : per-image detection polygons
+//                     (hidden by default) and their merged patches, when the
+//                     results carry segmentation polygons
 // Any OTHER layer present (e.g. a hand-supplied source_geopackage file, or a
 // generic GeoPackage used for testing — the panel doesn't assume the file it's
 // pointed at came from the 'geospatial' step) still renders, with a generic
@@ -238,7 +246,7 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
           const loaded = Object.keys(data);
           setLayerData(data);
           setSkippedLayers(skipped);
-          setVisible(Object.fromEntries(loaded.map((l) => [l, true])));
+          setVisible(Object.fromEntries(loaded.map((l) => [l, !HIDDEN_BY_DEFAULT.includes(l)])));
           setSidebarLayer(loaded.find((l) => l === "detections") || loaded[0] || "");
         }
       } catch (err: any) {
@@ -259,6 +267,7 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
     [runConfig]
   );
   const sprayMode = runConfig?.sprayMode || "binary";
+  const sprayMetric = runConfig?.sprayMetric || "count";
 
   const mapRef = useRef<any>(null);
   const layerRefs = useRef<Record<string, any>>({});
@@ -387,17 +396,30 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
                 {skippedLayers.length} layer(s) couldn't be converted
               </Badge>
             )}
-            {presentLayers.map((l) => (
-              <Anchor
-                key={l}
-                href={downloadUrl(apiBase, previewQs, l === "farm_boundary" ? "download-farm" : "download", l)}
-                target="_blank"
-                rel="noreferrer"
-                size="xs"
-              >
-                <Group gap={4} wrap="nowrap"><IconDownload size={12} />{layerLabel(l)} (.zip)</Group>
-              </Anchor>
-            ))}
+            {presentLayers.length > 0 && (
+              // One menu rather than a link per layer: a v2 GeoPackage has up
+              // to eight layers, which would push the header off-screen.
+              <Menu position="bottom-end" withinPortal zIndex={10002}>
+                <Menu.Target>
+                  <Anchor component="button" type="button" size="xs">
+                    <Group gap={4} wrap="nowrap"><IconDownload size={12} />Layer as Shapefile (.zip)<IconChevronDown size={12} /></Group>
+                  </Anchor>
+                </Menu.Target>
+                <Menu.Dropdown>
+                  {presentLayers.map((l) => (
+                    <Menu.Item
+                      key={l}
+                      component="a"
+                      href={downloadUrl(apiBase, previewQs, l === "farm_boundary" ? "download-farm" : "download", l)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {layerLabel(l)}
+                    </Menu.Item>
+                  ))}
+                </Menu.Dropdown>
+              </Menu>
+            )}
             {presentLayers.length > 0 && (
               <Anchor
                 href={downloadUrl(apiBase, previewQs, "download-gpkg", runId ? `run_${runId}` : "geospatial")}
@@ -413,7 +435,7 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
       </Paper>
 
       {sprayMode && layerData.spray_zones && (
-        <SprayLegend sprayMode={sprayMode} levels={levels} thresholds={thresholds} />
+        <SprayLegend sprayMode={sprayMode} sprayMetric={sprayMetric} levels={levels} thresholds={thresholds} />
       )}
 
       {missionFileOptions.length > 0 && (
@@ -452,6 +474,19 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
                     onEachFeature={onEach}
                   />
                 );
+              }
+              if (l === "spray_area") {
+                return (
+                  <GeoJSON
+                    key={l}
+                    data={fc}
+                    style={(f: any) => ({ color: "#7f1d1d", weight: 1.5, fillOpacity: 0.35, fillColor: sprayZoneColor(f?.properties || {}, levels, sprayMode) })}
+                    onEachFeature={onEach}
+                  />
+                );
+              }
+              if (STATIC_LAYER_STYLES[l]) {
+                return <GeoJSON key={l} data={fc} style={() => STATIC_LAYER_STYLES[l]} onEachFeature={onEach} />;
               }
               if (l === "detections") {
                 return (
@@ -545,6 +580,7 @@ interface Libs {
 interface RunGeoConfig {
   generatorMode?: string;
   sprayMode?: string;
+  sprayMetric?: string;
   levels?: string;
   thresholds?: string;
 }
@@ -552,21 +588,32 @@ interface RunGeoConfig {
 const OSM_TILE_URL = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
 const OSM_ATTRIBUTION = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 
-// The three layer names the 'geospatial' step's GeoPackage is documented to
-// contain (backend/geospatial.py / backend/steps/geospatial/step.json) — get
+// The layer names the 'geospatial' step's GeoPackage is documented to contain
+// (jobs/generate_geopackage / backend/steps/geospatial/step.json) — get
 // special styling below. Any OTHER layer in the GeoPackage still renders (see
 // the panel's generic-layer branch), just without this treatment: this panel
 // doesn't assume every GeoPackage it's pointed at came from that step.
 const KNOWN_LAYER_LABELS: Record<string, string> = {
+  image_footprints: "Image footprints",
   farm_boundary: "Farm boundary",
+  no_spray_area: "No-spray area",
+  spray_area: "Spray area",
   spray_zones: "Spray zones",
+  weed_patches: "Weed patches",
+  detection_polygons: "Detection polygons",
   detections: "Detections",
 };
-// Draw order: any layer outside the known three first (bottom, alphabetical
-// for determinism), then boundary, zones, detections on top — so detections
-// (points) stay the most visible/clickable layer regardless of what else the
-// GeoPackage contains.
-const KNOWN_LAYER_ORDER = ["farm_boundary", "spray_zones", "detections"];
+// Draw order: any layer outside the known ones first (bottom, alphabetical
+// for determinism), then the known ones bottom-to-top as listed — so
+// detections (points) stay the most visible/clickable layer regardless of
+// what else the GeoPackage contains.
+const KNOWN_LAYER_ORDER = [
+  "image_footprints", "farm_boundary", "no_spray_area", "spray_area",
+  "spray_zones", "weed_patches", "detection_polygons", "detections",
+];
+// Dense layers (one outline per image / per detection per image) that would
+// bury everything else; listed with a checkbox, off until asked for.
+const HIDDEN_BY_DEFAULT = ["image_footprints", "detection_polygons"];
 function layerDrawOrder(a: string, b: string): number {
   const ai = KNOWN_LAYER_ORDER.indexOf(a);
   const bi = KNOWN_LAYER_ORDER.indexOf(b);
@@ -590,6 +637,13 @@ function genericLayerColor(label: string): string {
 }
 
 const FARM_BOUNDARY_STYLE = { color: "#334155", weight: 2, fill: false, dashArray: "6 4" };
+// Fixed styles for the v2 layers that don't depend on feature attributes.
+const STATIC_LAYER_STYLES: Record<string, Record<string, unknown>> = {
+  image_footprints: { color: "#64748b", weight: 1, fill: false, opacity: 0.6 },
+  no_spray_area: { color: "#15803d", weight: 1, fillColor: "#22c55e", fillOpacity: 0.15 },
+  weed_patches: { color: "#581c87", weight: 1, fillColor: "#7e22ce", fillOpacity: 0.5 },
+  detection_polygons: { color: "#ea580c", weight: 1, fillColor: "#fb923c", fillOpacity: 0.2 },
+};
 const DETECTION_MARKER_STYLE = { radius: 5, color: "#dc2626", fillColor: "#f87171", fillOpacity: 0.85, weight: 1 };
 
 // --- mission overlay (path + direction arrows + start/end icons) ---------
@@ -706,11 +760,16 @@ function sprayZoneColor(props: Record<string, any>, levels: string[], sprayMode:
   return SPRAY_RAMP[Math.round(pos * (SPRAY_RAMP.length - 1))];
 }
 
-function SprayLegend({ sprayMode, levels, thresholds }: { sprayMode: string; levels: string[]; thresholds: string[] }) {
+function SprayLegend({ sprayMode, sprayMetric, levels, thresholds }: {
+  sprayMode: string; sprayMetric: string; levels: string[]; thresholds: string[];
+}) {
+  // A band applies from its threshold up (spray_decision_custom: count >= t);
+  // with spray_metric=area the thresholds are weed percentages.
+  const unit = sprayMetric === "area" ? "% weed" : "";
   const entries: { label: string; color: string }[] =
     sprayMode === "custom" && levels.length > 0
       ? levels.map((label, i) => ({
-          label: thresholds[i] ? `${label} (>${thresholds[i]})` : label,
+          label: thresholds[i] ? `${label} (≥${thresholds[i]}${unit})` : label,
           color: SPRAY_RAMP[Math.round((levels.length > 1 ? i / (levels.length - 1) : 0) * (SPRAY_RAMP.length - 1))],
         }))
       : [

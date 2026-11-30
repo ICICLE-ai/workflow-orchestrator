@@ -122,6 +122,12 @@ def _source_node_outputs(run_id: int, node_key: str, node_config: dict, resolved
     fileInputs, the geospatial resource's URI parser, ...) sees the same
     tapis://system/path shape a job step's own outputs use.
     """
+    return source_outputs(node_config, resolved, [p["name"] for p in get_node_output_ports(node_key)])
+
+
+def source_outputs(node_config: dict, resolved: dict, port_names: list) -> dict:
+    """The pure part of _source_node_outputs, shared with engine/local_import.py
+    so an imported run resolves a source node's wires the same way."""
     from engine.local_bundle import NODE_LOCAL_SYSTEM
 
     path = (node_config or {}).get("path", "")
@@ -131,8 +137,7 @@ def _source_node_outputs(run_id: int, node_key: str, node_config: dict, resolved
     if system and system != NODE_LOCAL_SYSTEM and path and "://" not in path:
         path = f"tapis://{system}/{path.lstrip('/')}"
     outputs = {"path": path}
-    for port in get_node_output_ports(node_key):
-        name = port["name"]
+    for name in port_names:
         outputs[name] = resolved[name] if name in resolved else path
     return outputs
 

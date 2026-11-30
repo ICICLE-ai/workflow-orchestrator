@@ -8,10 +8,13 @@
   "tapis_app_id": "generate-geopackage",
   "inputs": [
     { "name": "results", "type": "json_results" },
-    { "name": "images", "type": "image_dir" }
+    { "name": "images", "type": "image_dir" },
+    { "name": "metadata_csv", "type": "csv_data", "required": false },
+    { "name": "boundary", "type": "geopackage", "required": false }
   ],
   "outputs": [
-    { "name": "gpkg_output", "type": "geopackage", "output_path": "output.gpkg" }
+    { "name": "gpkg_output", "type": "geopackage", "output_path": "output.gpkg" },
+    { "name": "geolocation_report", "type": "csv_data", "output_path": "geolocation_report.csv" }
   ],
   "config_schema": {
     "spray_mode": {
@@ -66,8 +69,130 @@
     },
     "class_filter": {
       "type": "string",
-      "description": "Only include detections of this class (leave blank for all classes).",
+      "description": "Only include detections of this class. Blank uses the script's default, 'weed'; 'all' keeps every class.",
       "default": ""
+    },
+
+    "geolocation": {
+      "type": "select",
+      "options": ["footprint", "auto", "ray"],
+      "description": "footprint: v1's fixed ground footprint rotated by yaw. auto: per image, the camera-ray model when position, height above ground and lens are known, else footprint. ray: camera-ray only; images without that data are skipped.",
+      "default": "footprint"
+    },
+    "boundary_mode": {
+      "type": "select",
+      "options": ["detections", "auto", "footprints"],
+      "description": "detections: v1, the convex hull of the detections with the grid over the detections, unclipped. auto: the boundary input, else the outline of the image footprints. footprints: always the footprint outline. A wired boundary input is used in 'detections' and 'auto' mode.",
+      "default": "detections"
+    },
+    "boundary_hull": {
+      "type": "boolean",
+      "description": "Use the convex hull of the image footprints as the boundary (fills gaps between flight lines).",
+      "default": false
+    },
+    "no_clip_grid": {
+      "type": "boolean",
+      "description": "Keep the grid over the detections only, not clipped to the boundary.",
+      "default": false
+    },
+    "footprint_scope": {
+      "type": "select",
+      "options": ["all", "annotated"],
+      "description": "Image footprints for every image found, or only for images with detections.",
+      "default": "all"
+    },
+    "spray_metric": {
+      "type": "select",
+      "options": ["count", "area"],
+      "description": "count (v1): detections per cell. area: share of the cell covered by the merged detection polygons; needs segmentation polygons in the results.",
+      "default": "count"
+    },
+    "min_weed_percent": {
+      "type": "float",
+      "description": "spray_metric=area, spray_mode=binary: spray a cell when at least this % of it is weed.",
+      "default": 1.0
+    },
+    "patch_merge": {
+      "type": "select",
+      "options": ["vote", "union"],
+      "description": "How overlapping images' polygons become weed patches: vote keeps ground that most covering images call weed; union keeps anything any image called weed.",
+      "default": "vote"
+    },
+    "vote_threshold": {
+      "type": "float",
+      "description": "patch_merge=vote: share of covering images that must agree (blank = 0.5)."
+    },
+    "yaw_from_track": {
+      "type": "boolean",
+      "description": "Estimate a missing heading from the flight direction between consecutive images.",
+      "default": false
+    },
+    "require_yaw": {
+      "type": "boolean",
+      "description": "Skip images with no heading instead of assuming 0 (image top = north).",
+      "default": false
+    },
+    "yaw_offset_deg": {
+      "type": "float",
+      "description": "Degrees added to every heading (camera mounted rotated relative to the drone).",
+      "default": 0.0
+    },
+    "agl_m": {
+      "type": "float",
+      "description": "Fallback flight height above ground, in metres, for images that don't record it."
+    },
+    "focal_length_mm": {
+      "type": "float",
+      "description": "Fallback lens focal length in mm (with sensor_width_mm)."
+    },
+    "sensor_width_mm": {
+      "type": "float",
+      "description": "Fallback sensor width in mm (with focal_length_mm)."
+    },
+    "sensor_height_mm": {
+      "type": "float",
+      "description": "Fallback sensor height in mm (optional; derived from the image aspect if blank)."
+    },
+    "focal_length_px": {
+      "type": "float",
+      "description": "Fallback focal length in pixels (instead of mm + sensor size)."
+    },
+    "hfov_deg": {
+      "type": "float",
+      "description": "Fallback horizontal field of view in degrees."
+    },
+    "default_pitch_deg": {
+      "type": "float",
+      "description": "Camera tilt from straight down, in degrees, for images that don't record it.",
+      "default": 0.0
+    },
+    "default_roll_deg": {
+      "type": "float",
+      "description": "Camera roll in degrees for images that don't record it.",
+      "default": 0.0
+    },
+    "metadata_priority": {
+      "type": "string",
+      "description": "Order the metadata sources are tried in, per field, e.g. 'csv,xmp,exif,filename'. Blank: that order, or 'csv,exif,filename' with geolocation=footprint (v1 read the heading from EXIF only)."
+    },
+    "csv_pitch_convention": {
+      "type": "select",
+      "options": ["nadir-zero", "horizon-zero"],
+      "description": "Meaning of a 'pitch' column in the metadata CSV: 0 = straight down, or 0 = horizon (-90 = straight down).",
+      "default": "nadir-zero"
+    },
+    "csv_altitude_is_agl": {
+      "type": "boolean",
+      "description": "Treat an 'altitude' column in the metadata CSV as height above ground.",
+      "default": false
+    },
+    "filename_regex": {
+      "type": "string",
+      "description": "Regex with named groups lat, lon, agl, yaw, timestamp, to read metadata from image filenames."
+    },
+    "filename_timestamp_format": {
+      "type": "string",
+      "description": "strptime format for the regex's timestamp group, e.g. %Y%m%d_%H%M%S."
     }
   },
   "tapis_job": {
@@ -85,7 +210,9 @@
     "maxMinutes": 200,
     "fileInputs": [
       { "name": "results", "envKey": "results", "autoMountLocal": true, "sourceUrl": "${results}", "targetPath": "input/results.json" },
-      { "name": "images", "envKey": "images", "autoMountLocal": true, "sourceUrl": "${images}", "targetPath": "input/images" }
+      { "name": "images", "envKey": "images", "autoMountLocal": true, "sourceUrl": "${images}", "targetPath": "input/images" },
+      { "name": "metadata_csv", "envKey": "metadata_csv", "autoMountLocal": true, "sourceUrl": "${metadata_csv}", "targetPath": "input/metadata.csv", "if": "metadata_csv" },
+      { "name": "boundary", "envKey": "boundary", "autoMountLocal": true, "sourceUrl": "${boundary}", "targetPath": "input/boundary.gpkg", "if": "boundary" }
     ],
     "parameterSet": {
       "appArgs": [
@@ -116,7 +243,37 @@
         { "name": "score threshold", "arg": "--score-threshold" },
         { "name": "score threshold value", "arg": "${score_threshold}" },
         { "name": "class filter", "arg": "--class-filter", "if": "class_filter" },
-        { "name": "class filter value", "arg": "'${class_filter}'", "if": "class_filter" }
+        { "name": "class filter value", "arg": "'${class_filter}'", "if": "class_filter" },
+
+        { "name": "metadata csv", "arg": "--metadata-csv /input/metadata.csv", "if": "metadata_csv" },
+        { "name": "boundary file", "arg": "--boundary-file /input/boundary.gpkg", "if": "boundary" },
+        { "name": "geolocation auto", "arg": "--geolocation auto", "if": "geolocation=auto" },
+        { "name": "geolocation ray", "arg": "--geolocation ray", "if": "geolocation=ray" },
+        { "name": "boundary mode auto", "arg": "--boundary-mode auto", "if": "boundary_mode=auto" },
+        { "name": "boundary mode footprints", "arg": "--boundary-mode footprints", "if": "boundary_mode=footprints" },
+        { "name": "boundary hull", "arg": "--boundary-hull", "if": "boundary_hull" },
+        { "name": "no clip grid", "arg": "--no-clip-grid", "if": "no_clip_grid" },
+        { "name": "footprint scope", "arg": "--footprint-scope annotated", "if": "footprint_scope=annotated" },
+        { "name": "spray metric", "arg": "--spray-metric area", "if": "spray_metric=area" },
+        { "name": "min weed percent", "arg": "--min-weed-percent ${min_weed_percent}", "if": "spray_metric=area" },
+        { "name": "patch merge", "arg": "--patch-merge union", "if": "patch_merge=union" },
+        { "name": "vote threshold", "arg": "--vote-threshold ${vote_threshold}", "if": "vote_threshold" },
+        { "name": "yaw from track", "arg": "--yaw-from-track", "if": "yaw_from_track" },
+        { "name": "require yaw", "arg": "--require-yaw", "if": "require_yaw" },
+        { "name": "yaw offset", "arg": "--yaw-offset-deg ${yaw_offset_deg}", "if": "yaw_offset_deg" },
+        { "name": "agl", "arg": "--agl-m ${agl_m}", "if": "agl_m" },
+        { "name": "focal length mm", "arg": "--focal-length-mm ${focal_length_mm}", "if": "focal_length_mm" },
+        { "name": "sensor width", "arg": "--sensor-width-mm ${sensor_width_mm}", "if": "sensor_width_mm" },
+        { "name": "sensor height", "arg": "--sensor-height-mm ${sensor_height_mm}", "if": "sensor_height_mm" },
+        { "name": "focal length px", "arg": "--focal-length-px ${focal_length_px}", "if": "focal_length_px" },
+        { "name": "hfov", "arg": "--hfov-deg ${hfov_deg}", "if": "hfov_deg" },
+        { "name": "default pitch", "arg": "--default-pitch-deg ${default_pitch_deg}", "if": "default_pitch_deg" },
+        { "name": "default roll", "arg": "--default-roll-deg ${default_roll_deg}", "if": "default_roll_deg" },
+        { "name": "metadata priority", "arg": "--metadata-priority ${metadata_priority}", "if": "metadata_priority" },
+        { "name": "csv pitch convention", "arg": "--csv-pitch-convention horizon-zero", "if": "csv_pitch_convention=horizon-zero" },
+        { "name": "csv altitude is agl", "arg": "--csv-altitude-is-agl", "if": "csv_altitude_is_agl" },
+        { "name": "filename regex", "arg": "--filename-regex '${filename_regex}'", "if": "filename_regex" },
+        { "name": "filename timestamp format", "arg": "--filename-timestamp-format '${filename_timestamp_format}'", "if": "filename_timestamp_format" }
       ],
       "schedulerOptions": [
         { "name": "slurm account", "arg": "-A ${slurm_account}" },
