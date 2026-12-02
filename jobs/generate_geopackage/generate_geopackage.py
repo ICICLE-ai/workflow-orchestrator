@@ -884,40 +884,58 @@ def merge_patches_vote(det, fps, threshold):
     """Merge per-image detection polygons (UTM) by majority vote: a piece of ground is weed
     when at least `threshold` of the images that cover it detected weed there. Avoids the
     growth of a plain union of slightly misregistered views, and drops one-off detections.
-    det, fps: lists of (geometry, image_name)."""
+    det, fps: lists of (geometry, image_name).
+
+    Segmentation masks arrive as pixel staircases (hundreds of vertices each); overlapping
+    frames make GEOS noding of all of them at once fall back to snap-rounding and stall. So
+    outlines are simplified to 5 mm and snapped to 1 mm, and each cluster of overlapping
+    detections (a part of their union) is noded and voted on separately."""
     import shapely
     from shapely import STRtree
 
-    def clean(g):
-        g = shapely.make_valid(g).buffer(0)
+    def clean(g, tol):
+        if tol:
+            g = shapely.simplify(g, tol, preserve_topology=True)
+        g = shapely.make_valid(shapely.set_precision(g, 0.001)).buffer(0)
         return g if not g.is_empty else None
-    det = [(c, n) for c, n in ((clean(g), n) for g, n in det) if c is not None]
-    fps = [(c, n) for c, n in ((clean(g), n) for g, n in fps) if c is not None]
+    det = [(c, n) for c, n in ((clean(g, 0.005), n) for g, n in det) if c is not None]
+    fps = [(c, n) for c, n in ((clean(g, 0), n) for g, n in fps) if c is not None]
     if not det:
         return Polygon()
     det_union = unary_union([g for g, _ in det])
     if det_union.is_empty:
         return det_union
-    zone = det_union.buffer(0.01)
-    lines = [g.boundary for g, _ in det]
-    for g, _ in fps:
-        b = g.boundary.intersection(zone)
-        if not b.is_empty:
-            lines.append(b)
-    faces = [f for f in shapely.get_parts(shapely.polygonize(shapely.get_parts(unary_union(lines))))
-             if f.area > 1e-6]
-    det_tree, fp_tree = STRtree([g for g, _ in det]), STRtree([g for g, _ in fps]) if fps else None
+    det_tree = STRtree([g for g, _ in det])
+    fp_tree = STRtree([g for g, _ in fps]) if fps else None
     keep = []
-    for f in faces:
-        rp = f.representative_point()
-        if not det_union.contains(rp):
-            continue
-        pos = {det[i][1] for i in det_tree.query(rp, predicate="within")}
-        cov = {fps[i][1] for i in fp_tree.query(rp, predicate="within")} if fp_tree is not None else set()
-        cov |= pos
-        if cov and len(pos) / len(cov) >= threshold:
-            keep.append(f)
+    for cluster in shapely.get_parts(det_union):
+        zone = cluster.buffer(0.01)
+        lines = [det[i][0].boundary for i in det_tree.query(zone, predicate="intersects")]
+        covering = fp_tree.query(zone, predicate="intersects") if fp_tree is not None else []
+        for g in (fps[i][0] for i in covering):
+            b = g.boundary.intersection(zone)
+            if not b.is_empty:
+                lines.append(b)
+        faces = shapely.get_parts(shapely.polygonize(shapely.get_parts(unary_union(lines))))
+        shapely.prepare(cluster)
+        for f in faces:
+            if f.area <= 1e-6:
+                continue
+            rp = f.representative_point()
+            if not cluster.contains(rp):
+                continue
+            pos = {det[i][1] for i in det_tree.query(rp, predicate="within")}
+            cov = {fps[i][1] for i in fp_tree.query(rp, predicate="within")} if fp_tree is not None else set()
+            cov |= pos
+            if cov and len(pos) / len(cov) >= threshold:
+                keep.append(f)
     return unary_union(keep).buffer(0) if keep else Polygon()
+
+
+def stage(msg, t0):
+    """Progress line with the seconds since t0; returns a fresh t0."""
+    print(f"{msg} ({time.time() - t0:.0f}s)", flush=True)
+    return time.time()
 
 
 def build_grid(points_utm, boundary_utm, clip, cell_w_m, cell_h_m):
@@ -1119,6 +1137,7 @@ def main(argv=None):
         if m.method == "ray":
             m._R = _rot(m.get("yaw"), m.get("pitch"), m.get("roll"))
 
+    t0 = time.time()
     # detections
     points, polys, det_counts, dropped = [], [], defaultdict(int), 0
     for name, anns in grouped.items():
@@ -1160,6 +1179,7 @@ def main(argv=None):
             notes = "; ".join(metas[name].notes) if name in metas else "not found"
             print(f"  - {name}: {notes}", file=sys.stderr)
 
+    t0 = stage(f"Placed {len(points)} detection(s) and {len(polys)} outline(s)", t0)
     # footprints
     footprints = []
     for m in metas.values():
@@ -1194,6 +1214,7 @@ def main(argv=None):
         print(f"Wrote GeoPackage: {gpkg_path}")
         return
 
+    t0 = stage(f"Computed {len(footprints)} image footprint(s)", t0)
     utm = local_crs(all_geoms)
     pts_utm = gpd.GeoDataFrame(points, geometry="geometry", crs=OUT_CRS).to_crs(utm) if points \
         else empty_gdf(["geometry", "source_img", "score", "class", "method"]).to_crs(utm)
@@ -1212,12 +1233,11 @@ def main(argv=None):
                                         args.vote_threshold)
     else:
         weed_union = unary_union(list(polys_utm.geometry))
-    if weed_union is not None:
-        print(f"Merged {len(polys_utm)} detection polygon(s) into weed patches", flush=True)
     if args.spray_metric == "area" and args.weed_patches == "off":
         raise SystemExit("--spray-metric area needs --weed-patches on")
     if args.spray_metric == "area" and weed_union is None:
         raise SystemExit("--spray-metric area needs polygon detections ('points' or 'segmentation')")
+    t0 = stage("Prepared detection outlines" + (" and merged weed patches" if weed_union is not None else ""), t0)
     boundary_utm, boundary_src = build_boundary(args, points, footprints, utm)
     clip = boundary_utm is not None and boundary_src != "detections_convex_hull" and not args.no_clip_grid
     cells = build_grid(list(pts_utm.geometry), boundary_utm, clip,
@@ -1255,6 +1275,7 @@ def main(argv=None):
         gcells = empty_gdf(["cell_id", "geometry", "detection_count", "spray_decision", "area_m2",
                    "grid_col", "grid_row", "grid_epsg", "grid_cell_m"]).to_crs(utm)
 
+    t0 = stage(f"Built field outline and {len(gcells)} grid cell(s)", t0)
     # spray / no-spray areas
     spray_rows = []
     sprayed = gcells[gcells["spray_decision"] != "No"] if len(gcells) else gcells
@@ -1305,6 +1326,7 @@ def main(argv=None):
     if len(gdf_fp):
         gdf_fp["area_m2"] = gdf_fp.to_crs(utm).geometry.area.round(2)
 
+    t0 = stage("Built spray / no-spray areas", t0)
     gdf_cells.to_file(gpkg_path, layer="spray_zones", driver="GPKG")
     gdf_points.to_file(gpkg_path, layer="detections", driver="GPKG")
     gdf_boundary.to_file(gpkg_path, layer="farm_boundary", driver="GPKG")
