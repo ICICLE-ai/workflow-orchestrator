@@ -94,7 +94,7 @@ v1 arguments are unchanged except that `--imagedir` is now optional when `--meta
 | `--boundary-mode` | `file` with `--boundary-file`, else `detections` | `detections` (v1): hull of the detections, grid over them, unclipped. `auto`: file > image footprints > detections hull. `footprints`, `file`: force one |
 | `--boundary-hull` | off | Convex hull of the footprints instead of their exact union |
 | `--no-clip-grid` | off | v1 grid: over the detections only, not clipped |
-| `--footprint-scope` | `all` | Footprints for every image found, or only images with detections |
+| `--footprint-scope` | `all` | Footprints for the run's images: every image under `--imagedir` plus those with detections (CSV rows only without `--imagedir`; otherwise they are metadata lookups), or only images with detections |
 
 ## Segmentation input and weed patches (v2.1)
 
@@ -108,7 +108,7 @@ The detections JSON can also be the Workflow Studio segmentation format, `{"anno
 | `--spray-metric` | `count` | `count` (v1): detections per cell. `area`: share of the cell covered by `weed_patches`. Use `area` for patch-like targets and overlapping imagery, where counting points counts the same patch once per frame |
 | `--min-weed-percent` | `1` | `area` + `binary`: spray a cell from this weed % up |
 | `--spray-thresholds` | — | Now floats; in `area` mode they are weed % per band |
-| `--weed-patches` | `auto` | Build `weed_patches` (and per-cell `weed_area_m2`/`weed_fraction`). `auto`: only with `--spray-metric area`, because merging thousands of segmentation polygons is slow. `on` forces it for count runs |
+| `--weed-patches` | `on` | Build `weed_patches` (and per-cell `weed_area_m2`/`weed_fraction`) whenever detections are polygons. `off` skips the merge to save time on very large count runs |
 | `--patch-merge` | `vote` | `vote`: ground is weed if at least `--vote-threshold` of the images covering it detected weed there. `union`: anything any image detected |
 | `--vote-threshold` | `0.5` | Share of covering images that must agree |
 
@@ -117,7 +117,7 @@ Extra layers when polygons are present:
 | Layer | Geometry | Columns |
 |---|---|---|
 | `detection_polygons` | Polygon | One per detection per image: `source_img`, `score`, `class`, `method`, `area_m2` |
-| `weed_patches` | Polygon | Merged patches after voting: `area_m2` (only when patches are built, see `--weed-patches`) |
+| `weed_patches` | Polygon | Merged patches after voting: `area_m2` (polygon detections only) |
 
 `spray_zones` gains `weed_area_m2` and `weed_fraction` columns.
 
@@ -166,7 +166,7 @@ DJI_0001.JPG,10.012345,105.678901,20.0,92.5,1280.4,1280,960
 | Layer | Geometry | Columns |
 |---|---|---|
 | `detections` | Point | `source_img`, `score` (v1) + `class`, `method` |
-| `spray_zones` | Polygon | `cell_id`, `detection_count`, `spray_decision` (v1) + `area_m2` |
+| `spray_zones` | Polygon | `cell_id`, `detection_count`, `spray_decision` (v1) + `area_m2`, `grid_col`, `grid_row`, `grid_epsg`, `grid_cell_m` |
 | `farm_boundary` | Polygon | `name` (v1) + `source` (`file` / `image_footprints` / `detections_convex_hull`), `area_m2` |
 | `spray_area` | Polygon | Cells to spray, dissolved: one row per decision (`Yes`, or each band), `cell_count`, `area_m2` |
 | `no_spray_area` | Polygon | Boundary minus the spray area (or the dissolved `No` cells when there is no boundary to clip to), `area_m2` |
@@ -205,10 +205,15 @@ CPU only — do not pass `--nv`. Same dependencies as v1: `pyogrio`, `pyproj` an
 
 `rasterio` is needed **only** for `--dem`, and is not in the image (the Workflow Studio step doesn't offer a DEM). It ships its own GDAL/PROJ too, so if you add it, keep the build-time self-check passing to make sure the PROJ copies agree.
 
+## Grid lattice
+
+Spray-grid cells sit on a fixed lattice in the local UTM zone: cell edges are integer multiples of the cell size (`--grid-width`/`--grid-height` in metres), not the corner of the boundary. Two maps of the same area with the same cell size therefore share cells, identified by (`grid_col`, `grid_row`) with `grid_epsg` and `grid_cell_m` recorded per cell, which is what `compare_maps.py` joins on. This shifts cell edges relative to v1, which started the grid at the detections' south-west corner; counts per cell can differ from a v1 run, the detections themselves do not move.
+
 ## Tests
 
 ```bash
 python tests/test_generate_geopackage.py   # 26 checks; the DEM case is skipped without rasterio
+python tests/test_grid_alignment.py        # 9 checks: fixed-lattice grid, run-only extent, compare_maps layers
 ```
 
 `tests/v1_generate_geopackage.py` is the v1 script, kept as the reference. The checks cover: a v1 command gives the same detections as v1, within 2 cm and exactly on the footprint model's intended point (v1's error is its flat-earth conversion), with the detections-hull boundary; with the default flags a DJI image (XMP gimbal yaw, height and lens) still lands where v1 put it; ray geometry at nadir, with DJI yaw 90°, and at 10° pitch; CSV-only and CSV-plus-image metadata; filename metadata with yaw from the track; spray + no-spray areas adding up to a boundary file; a sloping DEM; and the footprint fallback with labelled assumptions.

@@ -921,7 +921,10 @@ def merge_patches_vote(det, fps, threshold):
 
 
 def build_grid(points_utm, boundary_utm, clip, cell_w_m, cell_h_m):
-    """Cells in UTM covering the boundary (or, v1-style, the detections)."""
+    """Cells in UTM covering the boundary (or, v1-style, the detections).
+
+    Cell edges sit on integer multiples of the cell size, so two runs over the
+    same area share cells (grid_col, grid_row) even when their extents differ."""
     if boundary_utm is not None and clip:
         minx, miny, maxx, maxy = boundary_utm.bounds
     elif points_utm:
@@ -930,24 +933,19 @@ def build_grid(points_utm, boundary_utm, clip, cell_w_m, cell_h_m):
         minx, miny, maxx, maxy = min(xs), min(ys), max(xs), max(ys)
     else:
         return []
-    nx = max(1, math.ceil((maxx - minx) / cell_w_m) + (1 if maxx == minx else 0))
-    ny = max(1, math.ceil((maxy - miny) / cell_h_m) + (1 if maxy == miny else 0))
-    if (maxx - minx) > 0 and (maxx - minx) % cell_w_m == 0:
-        nx += 1  # make sure points on the far edge fall inside a cell
-    if (maxy - miny) > 0 and (maxy - miny) % cell_h_m == 0:
-        ny += 1
+    c0, c1 = math.floor(minx / cell_w_m), math.floor(maxx / cell_w_m)
+    r0, r1 = math.floor(miny / cell_h_m), math.floor(maxy / cell_h_m)
     cells, cid = [], 0
-    for j in range(ny):
-        for i in range(nx):
-            c = box(minx + i * cell_w_m, miny + j * cell_h_m,
-                    minx + (i + 1) * cell_w_m, miny + (j + 1) * cell_h_m)
+    for r in range(r0, r1 + 1):
+        for c in range(c0, c1 + 1):
+            cell = box(c * cell_w_m, r * cell_h_m, (c + 1) * cell_w_m, (r + 1) * cell_h_m)
             if boundary_utm is not None and clip:
-                if not c.intersects(boundary_utm):
+                if not cell.intersects(boundary_utm):
                     continue
-                c = c.intersection(boundary_utm)
-                if c.is_empty or c.area <= 0:
+                cell = cell.intersection(boundary_utm)
+                if cell.is_empty or cell.area <= 0:
                     continue
-            cells.append({"cell_id": cid, "geometry": c})
+            cells.append({"cell_id": cid, "grid_col": c, "grid_row": r, "geometry": cell})
             cid += 1
     return cells
 
@@ -1024,10 +1022,10 @@ def parse_args(argv=None):
     q.add_argument("--patch-merge", choices=["vote", "union"], default="vote",
                    help="How overlapping frames' polygons become weed_patches: vote (default) keeps ground "
                         "that most covering images call weed; union keeps anything any image called weed")
-    q.add_argument("--weed-patches", choices=["auto", "on", "off"], default="auto",
-                   help="Build the merged weed_patches layer (and weed_area_m2/weed_fraction per cell). "
-                        "auto (default): only with --spray-metric area, since merging many segmentation "
-                        "polygons can be slow")
+    q.add_argument("--weed-patches", choices=["on", "off"], default="on",
+                   help="Build the merged weed_patches layer (and weed_area_m2/weed_fraction per cell) "
+                        "whenever the detections are polygons (default on). off skips the merge to save "
+                        "time on very large runs; --spray-metric area needs it")
     q.add_argument("--vote-threshold", type=float, default=0.5,
                    help="vote mode: share of covering images that must agree (default 0.5)")
     q.add_argument("--min-weed-percent", type=float, default=1.0,
@@ -1095,7 +1093,8 @@ def main(argv=None):
 
     names = set(grouped)
     if args.footprint_scope == "all":
-        names |= set(image_index) | set(csv_rows)
+        # the run's images only: CSV rows are metadata lookups, unless there is no image folder
+        names |= set(image_index) if args.imagedir else set(csv_rows)
 
     metas, missing_images = {}, []
     t0, todo = time.time(), sorted(names)
@@ -1179,7 +1178,8 @@ def main(argv=None):
 
     if not all_geoms:
         warn("no detections or footprints survived -- writing empty layers.")
-        empty_gdf(["cell_id", "geometry", "detection_count", "spray_decision", "area_m2"]) \
+        empty_gdf(["cell_id", "geometry", "detection_count", "spray_decision", "area_m2",
+                   "grid_col", "grid_row", "grid_epsg", "grid_cell_m"]) \
             .to_file(gpkg_path, layer="spray_zones", driver="GPKG")
         empty_gdf(["geometry", "source_img", "score", "class", "method"]) \
             .to_file(gpkg_path, layer="detections", driver="GPKG")
@@ -1202,7 +1202,7 @@ def main(argv=None):
     if polys_utm is not None:
         import shapely
         polys_utm["geometry"] = [shapely.make_valid(g).buffer(0) for g in polys_utm.geometry]
-    want_patches = args.weed_patches == "on" or (args.weed_patches == "auto" and args.spray_metric == "area")
+    want_patches = args.weed_patches == "on"
     if polys_utm is None or not want_patches:
         weed_union = None
     elif args.patch_merge == "vote":
@@ -1214,6 +1214,8 @@ def main(argv=None):
         weed_union = unary_union(list(polys_utm.geometry))
     if weed_union is not None:
         print(f"Merged {len(polys_utm)} detection polygon(s) into weed patches", flush=True)
+    if args.spray_metric == "area" and args.weed_patches == "off":
+        raise SystemExit("--spray-metric area needs --weed-patches on")
     if args.spray_metric == "area" and weed_union is None:
         raise SystemExit("--spray-metric area needs polygon detections ('points' or 'segmentation')")
     boundary_utm, boundary_src = build_boundary(args, points, footprints, utm)
@@ -1223,6 +1225,8 @@ def main(argv=None):
 
     if cells:
         gcells = gpd.GeoDataFrame(cells, geometry="geometry", crs=utm)
+        gcells["grid_epsg"] = utm.to_epsg()
+        gcells["grid_cell_m"] = f"{args.grid_width * M_PER_FT:.4f}x{args.grid_height * M_PER_FT:.4f}"
         if len(pts_utm):
             j = gpd.sjoin(pts_utm, gcells, how="inner", predicate="intersects")
             j = j[~j.index.duplicated(keep="first")]  # a point on a shared edge counts once
@@ -1248,7 +1252,8 @@ def main(argv=None):
             gcells["spray_decision"] = gcells["detection_count"].apply(
                 lambda c: spray_decision_custom(c, args.spray_levels, args.spray_thresholds))
     else:
-        gcells = empty_gdf(["cell_id", "geometry", "detection_count", "spray_decision", "area_m2"]).to_crs(utm)
+        gcells = empty_gdf(["cell_id", "geometry", "detection_count", "spray_decision", "area_m2",
+                   "grid_col", "grid_row", "grid_epsg", "grid_cell_m"]).to_crs(utm)
 
     # spray / no-spray areas
     spray_rows = []
@@ -1271,10 +1276,12 @@ def main(argv=None):
             return empty_gdf(cols)
         return gpd.GeoDataFrame(rows, geometry="geometry", crs=utm).to_crs(OUT_CRS)
 
-    cell_cols = ["cell_id", "detection_count", "spray_decision", "area_m2"] + \
+    cell_cols = ["cell_id", "detection_count", "spray_decision", "area_m2",
+                 "grid_col", "grid_row", "grid_epsg", "grid_cell_m"] + \
         (["weed_area_m2", "weed_fraction"] if "weed_fraction" in gcells.columns else [])
     gdf_cells = gcells.to_crs(OUT_CRS)[cell_cols + ["geometry"]] \
-        if len(gcells) else empty_gdf(["cell_id", "geometry", "detection_count", "spray_decision", "area_m2"])
+        if len(gcells) else empty_gdf(["cell_id", "geometry", "detection_count", "spray_decision", "area_m2",
+                   "grid_col", "grid_row", "grid_epsg", "grid_cell_m"])
     if polys:
         gdf_polys = gpd.GeoDataFrame(polys, geometry="geometry", crs=OUT_CRS)
         gdf_polys["area_m2"] = polys_utm.geometry.area.round(3).values
