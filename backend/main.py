@@ -20,6 +20,7 @@ from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 import json
 import glob
+import shutil
 import re
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID
@@ -1221,9 +1222,14 @@ def set_template_sharing(template_id: int, body: SharingUpdate, db: Session = De
     return _sharing_state(db, template_id, template)
 
 
+class CloneRequest(BaseModel):
+    # Name for the copy; defaults to "<source name> (copy)".
+    name: Optional[str] = None
+
+
 @app.post("/api/workflow-templates/{template_version_id}/clone")
-def clone_template(template_version_id: int, db: Session = Depends(get_db),
-                   user: AppUser = Depends(get_current_user)):
+def clone_template(template_version_id: int, body: Optional[CloneRequest] = None,
+                   db: Session = Depends(get_db), user: AppUser = Depends(get_current_user)):
     """Copy a template version the caller can READ into a new template they own.
 
     This is how a non-owner builds on a public template: they get version 1 of a
@@ -1238,7 +1244,7 @@ def clone_template(template_version_id: int, db: Session = Depends(get_db),
     clone = WorkflowTemplate(
         template_id=max_id + 1,
         version=1,
-        name=f"{source.name} (copy)",
+        name=((body.name or "").strip() if body else "") or f"{source.name} (copy)",
         description=source.description,
         category=source.category,
         allocation_account=source.allocation_account,
@@ -1293,6 +1299,72 @@ def clone_template(template_version_id: int, db: Session = Depends(get_db),
     }
 
 
+# A run in one of these states still has DBOS/Tapis work in flight that writes
+# back to its rows; deleting under it would fail those writes mid-run.
+_ACTIVE_RUN_STATUSES = {"RUNNING", "PENDING", "QUEUED", "SUBMITTED"}
+
+
+@app.delete("/api/workflow-templates/{template_id}")
+def delete_template(template_id: int, delete_runs: bool = False,
+                    db: Session = Depends(get_db), user: AppUser = Depends(get_current_user)):
+    """Delete a template the caller owns: every version, its nodes, edges,
+    triggers, shares and saved run/deploy settings.
+
+    Runs point at a version's rows, so a template with run history is only
+    deleted with `delete_runs=true`, which deletes those runs too (the UI asks
+    first). Refused (409) while any of its runs is still in progress, and when
+    other users have runs of it — deleting the template would wipe their history.
+    """
+    from engine import local_import
+
+    template = owned_template_or_404(db, user, template_id, action="deleted",
+                                     hint="Only its owner can delete it.")
+    version_ids = [v for (v,) in db.query(WorkflowTemplate.template_version_id)
+                   .filter(WorkflowTemplate.template_id == template_id).all()]
+    runs = db.query(PipelineRun).filter(PipelineRun.template_version_id.in_(version_ids)).all()
+
+    others = [r for r in runs if r.user_id != user.user_id]
+    if others:
+        raise HTTPException(status_code=409, detail={
+            "message": f"{len(others)} run(s) of this template belong to other users, so it can't be deleted. "
+                       "Unpublish or stop sharing it instead.",
+            "run_count": len(runs),
+        })
+    active = [r for r in runs if (r.status or "").upper() in _ACTIVE_RUN_STATUSES]
+    if active:
+        raise HTTPException(status_code=409, detail={
+            "message": f"{len(active)} run(s) of this template are still in progress. Stop them first.",
+            "run_count": len(runs),
+        })
+    if runs and not delete_runs:
+        raise HTTPException(status_code=409, detail={
+            "message": f"This template has {len(runs)} run(s). Delete them too to delete the template.",
+            "run_count": len(runs),
+            "needs_delete_runs": True,
+        })
+
+    name = template.name
+    run_ids = [r.run_id for r in runs]
+    imported_run_ids = [r.run_id for r in runs if local_import.is_local(r)]
+    # Runs first: their steps reference wf_node rows the template delete removes.
+    # run_step / run_edge / run_artifact cascade from pipeline_run.
+    if run_ids:
+        db.query(WorkflowTrigger).filter(WorkflowTrigger.last_run_id.in_(run_ids)) \
+            .update({WorkflowTrigger.last_run_id: None}, synchronize_session=False)
+        db.query(PipelineRun).filter(PipelineRun.run_id.in_(run_ids)).delete(synchronize_session=False)
+    # Keyed by template_id without a foreign key, so nothing cascades to them.
+    for model in (TemplateShare, DeployPreference, RunPreference):
+        db.query(model).filter(model.template_id == template_id).delete(synchronize_session=False)
+    # wf_node, wf_edge and workflow_trigger cascade from workflow_template.
+    db.query(WorkflowTemplate).filter(WorkflowTemplate.template_id == template_id).delete(synchronize_session=False)
+    db.commit()
+
+    # Imported runs keep their packed files on this backend.
+    for run_id in imported_run_ids:
+        shutil.rmtree(local_import.run_dir(run_id), ignore_errors=True)
+    return {"message": f"Deleted '{name}'.", "versions_deleted": len(version_ids), "runs_deleted": len(run_ids)}
+
+
 @app.get("/api/pipeline-runs")
 def list_pipeline_runs(db: Session = Depends(get_db), user: AppUser = Depends(get_current_user)):
     runs = visible_runs(db, user).order_by(PipelineRun.created_at.desc()).all()
@@ -1324,23 +1396,11 @@ def list_pipeline_runs(db: Session = Depends(get_db), user: AppUser = Depends(ge
     ]
 
 
-@app.post("/api/pipeline-runs/import-local", tags=["pipeline-runs"])
-async def import_local_run(request: Request, db: Session = Depends(get_db),
-                           user: AppUser = Depends(get_current_user)):
-    """Record a run executed on the user's own node, from the runner's package.
-
-    The body is the `run-<id>-report.zip` the runner writes at the end of every
-    run (send it as-is, e.g. `Content-Type: application/zip`). It becomes a
-    normal run of the template version the bundle was exported from, with each
-    step's status, log tail and small output files, viewable on the run page.
-    Importing the same package again returns the run it already created.
-    """
+def _import_package(db: Session, user: AppUser, data: bytes, node_system: str | None) -> dict:
+    """Shared by both import routes: create the run, or return the one this
+    package already became (pointing its node paths at node_system if given)."""
     from engine import local_import
 
-    declared = request.headers.get("content-length")
-    if declared and declared.isdigit() and int(declared) > local_import.MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Package is larger than the upload limit.")
-    data = await request.body()
     try:
         report, zf = local_import.open_package(data)
     except local_import.PackageError as e:
@@ -1349,12 +1409,89 @@ async def import_local_run(request: Request, db: Session = Depends(get_db),
     template = template_or_404(db, user, local_import.template_version_id(report))
     existing = local_import.find_existing(visible_runs(db, user), report)
     if existing:
-        return {"run_id": existing.run_id, "already_imported": True}
+        updated = 0
+        if node_system and existing.user_id == user.user_id:
+            updated = local_import.attach_node_system(db, existing, node_system)
+        return {"run_id": existing.run_id, "already_imported": True, "paths_updated": updated}
     try:
-        run = local_import.create_run(db, user, template, report, zf)
+        run = local_import.create_run(db, user, template, report, zf, node_system)
     except local_import.PackageError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"run_id": run.run_id, "already_imported": False}
+
+
+def _check_node_system(node_system: str | None) -> str | None:
+    node_system = (node_system or "").strip() or None
+    if node_system and not re.fullmatch(r"[A-Za-z0-9._-]+", node_system):
+        raise HTTPException(status_code=400, detail="node_system must be a Tapis system id.")
+    return node_system
+
+
+@app.post("/api/pipeline-runs/import-local", tags=["pipeline-runs"])
+async def import_local_run(request: Request, node_system: Optional[str] = None,
+                           db: Session = Depends(get_db), user: AppUser = Depends(get_current_user)):
+    """Record a run executed on the user's own node, from the runner's package.
+
+    The body is the `run-<id>-report.zip` the runner writes at the end of every
+    run (send it as-is, e.g. `Content-Type: application/zip`). It becomes a
+    normal run of the template version the bundle was exported from, with each
+    step's status, log tail and small output files, viewable on the run page.
+    Importing the same package again returns the run it already created.
+
+    `node_system` (optional): the Tapis system the node's filesystem is on.
+    Outputs too large to pack keep their node path; with this they become
+    tapis:// URIs on that system, so panels can still read them.
+    """
+    from engine import local_import
+
+    node_system = _check_node_system(node_system)
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > local_import.MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Package is larger than the upload limit.")
+    return _import_package(db, user, await request.body(), node_system)
+
+
+class TapisImportRequest(BaseModel):
+    system: str
+    path: str
+    # Defaults to `system`: the zip usually sits on the same filesystem the runner used.
+    node_system: Optional[str] = None
+
+
+@app.post("/api/pipeline-runs/import-tapis", tags=["pipeline-runs"])
+def import_tapis_run(body: TapisImportRequest, db: Session = Depends(get_db),
+                     user: AppUser = Depends(get_current_user)):
+    """Same as import-local, but the package is read from a Tapis system and path
+    (as the current user) instead of being uploaded from the browser."""
+    from engine import local_import
+
+    system = _check_node_system(body.system)
+    path = (body.path or "").strip()
+    if not system or not path.startswith("/"):
+        raise HTTPException(status_code=400, detail="Give a Tapis system and the zip's full path (starting with /).")
+    node_system = _check_node_system(body.node_system) or system
+
+    token = _user_tapis_token(user, db)
+    buf = bytearray()
+    try:
+        with httpx.stream("GET", _tapis_files_url("content", system, path), headers={"X-Tapis-Token": token},
+                          timeout=httpx.Timeout(60, read=300)) as resp:
+            if resp.status_code != 200:
+                code = resp.status_code if resp.status_code in (401, 403, 404) else 502
+                detail = {404: f"No file at {path} on {system}.",
+                          401: "Tapis rejected the token (expired or unauthorized).",
+                          403: f"You don't have access to {path} on {system}."}.get(
+                    resp.status_code, f"Tapis download failed (HTTP {resp.status_code}).")
+                raise HTTPException(status_code=code, detail=detail)
+            for chunk in resp.iter_bytes(1 << 20):
+                buf += chunk
+                if len(buf) > local_import.MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Package is larger than the upload limit.")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Could not reach Tapis: {type(e).__name__}")
+    return _import_package(db, user, bytes(buf), node_system)
 
 
 @app.get("/api/pipeline-runs/{run_id}/detail")
