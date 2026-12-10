@@ -1,6 +1,7 @@
 import type { Route } from "./+types/templates";
-import { AppShell, Container, Title, Text, Button, Group, Card, SimpleGrid, ThemeIcon, ActionIcon, TextInput, Select, Badge, Tooltip, SegmentedControl } from "@mantine/core";
-import { IconActivity, IconArrowLeft, IconPlus, IconEdit, IconSearch, IconShare, IconWorld, IconUsers, IconLock } from "@tabler/icons-react";
+import { AppShell, Container, Title, Text, Button, Group, Card, SimpleGrid, ThemeIcon, ActionIcon, TextInput, Select, Badge, Tooltip, SegmentedControl, Menu } from "@mantine/core";
+import { IconActivity, IconArrowLeft, IconPlus, IconEdit, IconSearch, IconShare, IconWorld, IconUsers, IconLock, IconDots, IconCopy, IconTrash } from "@tabler/icons-react";
+import { notifications } from "@mantine/notifications";
 import { useNavigate, useRevalidator } from "react-router";
 import { useMemo, useState } from "react";
 import { apiFetch } from "../lib/api";
@@ -8,6 +9,7 @@ import TopNav from "../components/TopNav";
 import ThemeToggle from "../components/ThemeToggle";
 import RunDefaultsMenu from "../components/RunDefaultsMenu";
 import ShareDialog from "../components/ShareDialog";
+import { DuplicateTemplateDialog, DeleteTemplateDialog } from "../components/TemplateActionDialogs";
 
 export async function clientLoader() {
   const res = await apiFetch("/api/workflow-templates");
@@ -58,6 +60,8 @@ export default function Templates({ loaderData }: Route.ComponentProps) {
   const revalidator = useRevalidator();
   const templates = loaderData;
   const [sharing, setSharing] = useState<any | null>(null);
+  const [duplicating, setDuplicating] = useState<any | null>(null);
+  const [deleting, setDeleting] = useState<any | null>(null);
   const [access, setAccess] = useState("all");
 
   const [search, setSearch] = useState("");
@@ -191,6 +195,23 @@ export default function Templates({ loaderData }: Route.ComponentProps) {
                         </ActionIcon>
                       </Tooltip>
                     )}
+                    <Menu position="bottom-end" withinPortal>
+                      <Menu.Target>
+                        <ActionIcon variant="light" color="gray" size="lg" radius="md" aria-label="More actions">
+                          <IconDots size={16} />
+                        </ActionIcon>
+                      </Menu.Target>
+                      <Menu.Dropdown>
+                        <Menu.Item leftSection={<IconCopy size={14} />} onClick={() => setDuplicating(t)}>
+                          Duplicate
+                        </Menu.Item>
+                        {t.is_owner && (
+                          <Menu.Item color="red" leftSection={<IconTrash size={14} />} onClick={() => setDeleting(t)}>
+                            Delete
+                          </Menu.Item>
+                        )}
+                      </Menu.Dropdown>
+                    </Menu>
                   </Group>
                 </Card>
                   ))}
@@ -201,6 +222,32 @@ export default function Templates({ loaderData }: Route.ComponentProps) {
         </Container>
       </AppShell.Main>
 
+      {duplicating && (
+        <DuplicateTemplateDialog
+          template={duplicating}
+          onClose={() => setDuplicating(null)}
+          onDone={(r) => {
+            setDuplicating(null);
+            notifications.show({ color: "green", title: "Duplicated", message: `Created '${r.name}'.` });
+            revalidator.revalidate();
+          }}
+        />
+      )}
+      {deleting && (
+        <DeleteTemplateDialog
+          template={deleting}
+          onClose={() => setDeleting(null)}
+          onDone={(r) => {
+            notifications.show({
+              color: "green",
+              title: "Deleted",
+              message: `Deleted '${deleting.name}'${r.runs_deleted ? ` and ${r.runs_deleted} run(s)` : ""}.`,
+            });
+            setDeleting(null);
+            revalidator.revalidate();
+          }}
+        />
+      )}
       {sharing && (
         <ShareDialog
           opened

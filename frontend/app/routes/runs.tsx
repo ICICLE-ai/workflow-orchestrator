@@ -1,5 +1,5 @@
 import type { Route } from "./+types/runs";
-import { AppShell, Container, Title, Text, Button, Group, Card, ThemeIcon, ActionIcon, Badge, Stack, Collapse, Loader, Modal, Code, ScrollArea, TextInput, Select, Tooltip, FileButton } from "@mantine/core";
+import { AppShell, Container, Title, Text, Button, Group, Card, ThemeIcon, ActionIcon, Badge, Stack, Collapse, Loader, Modal, Code, ScrollArea, TextInput, Select, Tooltip } from "@mantine/core";
 import { IconActivity, IconArrowLeft, IconRefresh, IconChevronDown, IconChevronRight, IconPlayerStop, IconFileText, IconSearch, IconPlayerPlay, IconUpload, IconServer } from "@tabler/icons-react";
 import { notifications } from "@mantine/notifications";
 import { useNavigate } from "react-router";
@@ -7,6 +7,7 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { apiFetch } from "../lib/api";
 import TopNav from "../components/TopNav";
 import ThemeToggle from "../components/ThemeToggle";
+import ImportRunModal from "../components/ImportRunModal";
 
 export async function clientLoader() {
   const res = await apiFetch("/api/pipeline-runs");
@@ -210,31 +211,19 @@ export default function Runs({ loaderData }: Route.ComponentProps) {
   }, []);
 
   // A run executed on the user's own node, from the run-<id>-report.zip the
-  // runner writes at the end (see backend/engine/local_import.py). The zip is
-  // sent as the raw body; the backend has no multipart parser.
-  const handleImport = useCallback(async (file: File | null) => {
-    if (!file) return;
-    setImporting(true);
-    try {
-      const r = await apiFetch("/api/pipeline-runs/import-local", {
-        method: "POST",
-        headers: { "Content-Type": "application/zip" },
-        body: file,
-      });
-      if (!r.ok) {
-        const err = await r.json().catch(() => ({}));
-        throw new Error(err.detail || `Could not import the run (HTTP ${r.status}).`);
-      }
-      const result = await r.json();
-      if (result.already_imported) {
-        notifications.show({ color: "blue", title: "Already imported", message: `This package is run #${result.run_id}.` });
-      }
-      navigate(`/runs/${result.run_id}`);
-      return;
-    } catch (e: any) {
-      notifications.show({ color: "red", title: "Could not import", message: e?.message || "Unknown error" });
-    }
+  // runner writes at the end (see ImportRunModal and backend/engine/local_import.py).
+  const handleImported = useCallback((result: { run_id: number; already_imported: boolean; paths_updated?: number }) => {
     setImporting(false);
+    if (result.already_imported) {
+      notifications.show({
+        color: "blue",
+        title: "Already imported",
+        message: result.paths_updated
+          ? `This package is run #${result.run_id}; its node outputs now open from the chosen Tapis system.`
+          : `This package is run #${result.run_id}.`,
+      });
+    }
+    navigate(`/runs/${result.run_id}`);
   }, [navigate]);
 
   // One-click "carry on from where it stopped" — no checkpoint, so nothing that
@@ -314,16 +303,12 @@ export default function Runs({ loaderData }: Route.ComponentProps) {
           <Group justify="space-between" mb="xl">
             <Title order={2}>Past Runs</Title>
             <Group gap="sm">
-              <FileButton onChange={handleImport} accept=".zip,application/zip">
-                {(props) => (
-                  <Tooltip label="Upload the run-<id>-report.zip the runner wrote after running this workflow on your own node">
-                    <Button {...props} variant="default" disabled={importing}
-                      leftSection={importing ? <Loader size={14} /> : <IconUpload size={16} />}>
-                      {importing ? 'Importing…' : 'Import local run'}
-                    </Button>
-                  </Tooltip>
-                )}
-              </FileButton>
+              <Tooltip label="Import the run-<id>-report.zip the runner wrote after running this workflow on your own node">
+                <Button variant="default" onClick={() => setImporting(true)} leftSection={<IconUpload size={16} />}>
+                  Import local run
+                </Button>
+              </Tooltip>
+              <ImportRunModal opened={importing} onClose={() => setImporting(false)} onImported={handleImported} />
               <Button variant="light" leftSection={refreshing ? <Loader size={14} /> : <IconRefresh size={16} />} onClick={refresh}>
                 Refresh
               </Button>

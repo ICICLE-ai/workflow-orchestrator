@@ -86,6 +86,7 @@ from shapely.ops import unary_union
 # ---------------------------------------------------------------------------
 M_PER_FT = 0.3048
 GEOD = Geod(ellps="WGS84")
+POLY_SIMPLIFY_M = 0.005           # detection outline simplification tolerance
 MAX_OFFSET_M = 1000.0            # program bound, as in the ray-method write-up
 FULL_FRAME_DIAG_MM = 43.2666     # 35 mm-equivalent diagonal
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".tif", ".tiff")
@@ -898,7 +899,7 @@ def merge_patches_vote(det, fps, threshold):
             g = shapely.simplify(g, tol, preserve_topology=True)
         g = shapely.make_valid(shapely.set_precision(g, 0.001)).buffer(0)
         return g if not g.is_empty else None
-    det = [(c, n) for c, n in ((clean(g, 0.005), n) for g, n in det) if c is not None]
+    det = [(c, n) for c, n in ((clean(g, POLY_SIMPLIFY_M), n) for g, n in det) if c is not None]
     fps = [(c, n) for c, n in ((clean(g, 0), n) for g, n in fps) if c is not None]
     if not det:
         return Polygon()
@@ -1222,7 +1223,10 @@ def main(argv=None):
     polys_utm = gpd.GeoDataFrame(polys, geometry="geometry", crs=OUT_CRS).to_crs(utm) if polys else None
     if polys_utm is not None:
         import shapely
-        polys_utm["geometry"] = [shapely.make_valid(g).buffer(0) for g in polys_utm.geometry]
+        # segmentation masks are pixel staircases; 5 mm keeps the shape (~0.4 % area) and
+        # cuts the vertex count ~25x, which is what makes the layer loadable in a map
+        polys_utm["geometry"] = [shapely.make_valid(shapely.simplify(g, POLY_SIMPLIFY_M, preserve_topology=True)).buffer(0)
+                                 for g in polys_utm.geometry]
     want_patches = args.weed_patches == "on"
     if polys_utm is None or not want_patches:
         weed_union = None
@@ -1304,7 +1308,7 @@ def main(argv=None):
         if len(gcells) else empty_gdf(["cell_id", "geometry", "detection_count", "spray_decision", "area_m2",
                    "grid_col", "grid_row", "grid_epsg", "grid_cell_m"])
     if polys:
-        gdf_polys = gpd.GeoDataFrame(polys, geometry="geometry", crs=OUT_CRS)
+        gdf_polys = polys_utm.to_crs(OUT_CRS)
         gdf_polys["area_m2"] = polys_utm.geometry.area.round(3).values
         if weed_union is not None:
             merged = [g for g in (getattr(weed_union, "geoms", None) or [weed_union])]

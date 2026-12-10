@@ -124,6 +124,10 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [layerData, setLayerData] = useState<Record<string, any>>({});
+  // Every layer the GeoPackage has; layers hidden by default are only fetched
+  // when first switched on (detection_polygons alone can be many MB).
+  const [allLayers, setAllLayers] = useState<string[]>([]);
+  const [layerLoading, setLayerLoading] = useState<Record<string, boolean>>({});
   const [skippedLayers, setSkippedLayers] = useState<string[]>([]);
   const [runConfig, setRunConfig] = useState<RunGeoConfig | null>(null);
   const [missingCount, setMissingCount] = useState(0);
@@ -222,10 +226,11 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
         // run with more than one geopackage-producing step this may reflect
         // the wrong one's config; that only affects the legend's colors/labels,
         // never which data actually renders, so it's left as a soft best-effort.
+        const initial = present.filter((l) => !HIDDEN_BY_DEFAULT.includes(l));
         const [cfgRes, missingRes, ...geojsonResults] = await Promise.all([
           runId ? apiFetch(`/api/pipeline-runs/${runId}/geospatial/config`) : Promise.resolve(null),
           apiFetch(`${apiBase}/missing${previewQs}`),
-          ...present.map((label) => apiFetch(`${apiBase}/geojson/${encodeURIComponent(label)}${previewQs}`)),
+          ...initial.map((label) => apiFetch(`${apiBase}/geojson/${encodeURIComponent(label)}${previewQs}`)),
         ]);
 
         if (cancelled) return;
@@ -238,15 +243,17 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
 
         const data: Record<string, any> = {};
         const skipped: string[] = [];
-        for (let i = 0; i < present.length; i++) {
-          if (geojsonResults[i].ok) data[present[i]] = await geojsonResults[i].json();
-          else skipped.push(present[i]);
+        for (let i = 0; i < initial.length; i++) {
+          if (geojsonResults[i].ok) data[initial[i]] = await geojsonResults[i].json();
+          else skipped.push(initial[i]);
         }
         if (!cancelled) {
           const loaded = Object.keys(data);
+          fittedRef.current = false;
           setLayerData(data);
+          setAllLayers(present.filter((l) => !skipped.includes(l)));
           setSkippedLayers(skipped);
-          setVisible(Object.fromEntries(loaded.map((l) => [l, !HIDDEN_BY_DEFAULT.includes(l)])));
+          setVisible(Object.fromEntries(present.map((l) => [l, !HIDDEN_BY_DEFAULT.includes(l)])));
           setSidebarLayer(loaded.find((l) => l === "detections") || loaded[0] || "");
         }
       } catch (err: any) {
@@ -271,22 +278,42 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
 
   const mapRef = useRef<any>(null);
   const layerRefs = useRef<Record<string, any>>({});
+  const fittedRef = useRef(false);
 
-  // Fit the map to the union of every loaded gpkg layer PLUS the mission
-  // overlay (if any), once loaded.
+  // Fetch a layer that was hidden at load time, the first time it's needed
+  // (switched on, or picked in the sidebar).
+  const ensureLayer = useCallback(async (label: string) => {
+    if (layerData[label] || layerLoading[label]) return;
+    setLayerLoading((m) => ({ ...m, [label]: true }));
+    try {
+      const res = await apiFetch(`${apiBase}/geojson/${encodeURIComponent(label)}${previewQs}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const fc = await res.json();
+      setLayerData((d) => ({ ...d, [label]: fc }));
+    } catch {
+      setSkippedLayers((s) => (s.includes(label) ? s : [...s, label]));
+      setVisible((v) => ({ ...v, [label]: false }));
+    } finally {
+      setLayerLoading((m) => ({ ...m, [label]: false }));
+    }
+  }, [layerData, layerLoading, apiBase, previewQs]);
+
+  // Fit the map to the loaded gpkg layers PLUS the mission overlay (if any),
+  // once, when data first arrives; layers loaded later don't move the view.
   useEffect(() => {
-    if (!libs || !mapRef.current) return;
+    if (!libs || !mapRef.current || fittedRef.current) return;
     const collections = [...Object.values(layerData), missionFeatures].filter(Boolean);
-    if (collections.length === 0) return;
-    const merged = { type: "FeatureCollection" as const, features: collections.flatMap((fc: any) => fc.features || []) };
-    const bounds = libs.L.geoJSON(merged as any).getBounds();
-    if (bounds.isValid()) mapRef.current.fitBounds(bounds, { padding: [20, 20], maxZoom: 19 });
+    const b = collectionsBounds(collections);
+    if (!b) return;
+    fittedRef.current = true;
+    mapRef.current.fitBounds([[b[1], b[0]], [b[3], b[2]]], { padding: [20, 20], maxZoom: 19 });
   }, [libs, layerData, missionFeatures]);
 
   const onEachFeature = useCallback((feature: any, layer: any, layerKey: string, idx: number) => {
     const id = `${layerKey}-${idx}`;
     layerRefs.current[id] = layer;
-    layer.bindPopup(buildPopup(feature.properties || {}));
+    // built when opened, not for every feature up front
+    layer.bindPopup(() => buildPopup(feature.properties || {}));
   }, []);
 
   const focusFeature = (layerKey: string, idx: number) => {
@@ -342,8 +369,9 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
   }
 
   const { MapContainer, TileLayer, GeoJSON, Marker } = libs;
-  const presentLayers = Object.keys(layerData).sort(layerDrawOrder);
-  const sidebarFeatures = (layerData[sidebarLayer]?.features || []).map((f: any, i: number) => ({
+  const presentLayers = allLayers.length ? allLayers : Object.keys(layerData).sort(layerDrawOrder);
+  const sidebarAll = layerData[sidebarLayer]?.features || [];
+  const sidebarFeatures = sidebarAll.slice(0, SIDEBAR_MAX_ROWS).map((f: any, i: number) => ({
     idx: i,
     geomType: f.geometry?.type || "Unknown",
     coords: representativeCoords(f.geometry),
@@ -364,7 +392,7 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
               <Checkbox
                 key={l}
                 size="xs"
-                label={layerLabel(l)}
+                label={layerLoading[l] ? `${layerLabel(l)} (loading…)` : layerLabel(l)}
                 checked={!!visible[l]}
                 onChange={(e) => {
                   // Read .checked synchronously — the native ChangeEvent's
@@ -373,6 +401,7 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
                   // point, not during the event itself.
                   const checked = e.currentTarget.checked;
                   setVisible((v) => ({ ...v, [l]: checked }));
+                  if (checked) ensureLayer(l);
                 }}
               />
             ))}
@@ -455,12 +484,14 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
 
       <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
         <div style={{ flex: 1, minWidth: 0 }}>
-          <MapContainer ref={mapRef} center={[0, 0]} zoom={2} style={{ height: "100%", width: "100%" }}>
+          {/* preferCanvas: thousands of points/polygons as one canvas, not one SVG element each */}
+          <MapContainer ref={mapRef} center={[0, 0]} zoom={2} preferCanvas style={{ height: "100%", width: "100%" }}>
             <TileLayer url={OSM_TILE_URL} attribution={OSM_ATTRIBUTION} maxZoom={19} />
             {presentLayers.map((l) => {
-              if (!visible[l]) return null;
               const fc = layerData[l];
-              const onEach = (f: any, ly: any) => onEachFeature(f, ly, l, fc.features.indexOf(f));
+              if (!visible[l] || !fc) return null;
+              const index = featureIndex(fc);
+              const onEach = (f: any, ly: any) => onEachFeature(f, ly, l, index.get(f) ?? -1);
 
               if (l === "farm_boundary") {
                 return <GeoJSON key={l} data={fc} style={() => FARM_BOUNDARY_STYLE} onEachFeature={onEach} />;
@@ -526,16 +557,21 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
               w={150}
               data={presentLayers.map((l) => ({ value: l, label: layerLabel(l) }))}
               value={sidebarLayer}
-              onChange={(v) => v && setSidebarLayer(v)}
+              onChange={(v) => { if (v) { setSidebarLayer(v); ensureLayer(v); } }}
               allowDeselect={false}
               comboboxProps={{ withinPortal: true, zIndex: 10002 }}
             />
           </Group>
+          {sidebarAll.length > SIDEBAR_MAX_ROWS && (
+            <Text size="xs" c="dimmed" px="xs">
+              Showing the first {SIDEBAR_MAX_ROWS} of {sidebarAll.length.toLocaleString()}; click a feature on the map for the rest.
+            </Text>
+          )}
           <Divider />
           <ScrollArea style={{ flex: 1 }} px="xs" pb="xs">
             {sidebarFeatures.length === 0 ? (
               <Text size="xs" c="dimmed" fs="italic" px="xs" mt="xs">
-                {loading ? "Loading…" : "No features in this layer."}
+                {loading || layerLoading[sidebarLayer] ? "Loading…" : "No features in this layer."}
               </Text>
             ) : (
               <Stack gap={4} mt="xs">
@@ -614,6 +650,42 @@ const KNOWN_LAYER_ORDER = [
 // Dense layers (one outline per image / per detection per image) that would
 // bury everything else; listed with a checkbox, off until asked for.
 const HIDDEN_BY_DEFAULT = ["image_footprints", "detection_polygons"];
+
+// The sidebar is a plain list; thousands of rows make the panel sluggish.
+const SIDEBAR_MAX_ROWS = 500;
+
+// feature -> position in its collection, built once per collection (indexOf
+// per feature is quadratic: ~70M comparisons for 8k detections).
+const featureIndexCache = new WeakMap<object, Map<any, number>>();
+function featureIndex(fc: any): Map<any, number> {
+  let m = featureIndexCache.get(fc);
+  if (!m) {
+    m = new Map((fc.features || []).map((f: any, i: number) => [f, i]));
+    featureIndexCache.set(fc, m);
+  }
+  return m;
+}
+
+// [minLon, minLat, maxLon, maxLat] over every coordinate, without building
+// Leaflet layers just to measure them.
+function collectionsBounds(collections: any[]): [number, number, number, number] | null {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const walk = (c: any) => {
+    if (typeof c[0] === "number") {
+      if (c[0] < x0) x0 = c[0];
+      if (c[0] > x1) x1 = c[0];
+      if (c[1] < y0) y0 = c[1];
+      if (c[1] > y1) y1 = c[1];
+    } else for (const k of c) walk(k);
+  };
+  const walkGeom = (g: any) => {
+    if (!g) return;
+    if (g.type === "GeometryCollection") g.geometries.forEach(walkGeom);
+    else if (g.coordinates) walk(g.coordinates);
+  };
+  for (const fc of collections) for (const f of fc.features || []) walkGeom(f.geometry);
+  return Number.isFinite(x0) ? [x0, y0, x1, y1] : null;
+}
 function layerDrawOrder(a: string, b: string): number {
   const ai = KNOWN_LAYER_ORDER.indexOf(a);
   const bi = KNOWN_LAYER_ORDER.indexOf(b);

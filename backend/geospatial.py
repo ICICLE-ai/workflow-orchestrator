@@ -28,14 +28,20 @@ resource id for a pipeline run. A run is assumed to have at most one
 geopackage-producing node (see _find_gpkg_producing_node); a run with two
 would silently pick the first WfNode match.
 """
+import gzip
+import hashlib
 import json
 import os
 import sqlite3
 import tempfile
+import threading
+import time
 import zipfile
 
 import geopandas as gpd
 import httpx
+import numpy as np
+import shapely
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
@@ -84,7 +90,8 @@ def _resolve_uri_param(uri: str):
     if not system:
         raise HTTPException(
             status_code=422,
-            detail=f"'uri' must be a tapis://system/path URI (got {uri!r}).",
+            detail=(f"'uri' must be a tapis://system/path URI (got {uri!r}). If this is an imported "
+                    "run, import it again and pick the Tapis system the node's files are on."),
         )
     return system, path
 
@@ -154,7 +161,8 @@ def _gpkg_tapis_location(run_id: int, db: Session, user: AppUser):
             detail=(
                 f"GeoPackage output has no Tapis system (got {gpkg_uri!r}, expected "
                 "tapis://system/path). If this came from a source_geopackage node, "
-                "open its settings and pick a Tapis system, then re-run."
+                "open its settings and pick a Tapis system, then re-run. If this is an "
+                "imported run, import it again and pick the Tapis system the node's files are on."
             ),
         )
     return system, path
@@ -170,17 +178,80 @@ def _fetch_gpkg_at(system: str, path: str, user: AppUser, db: Session, dest_path
     token = _user_tapis_token(user, db)
     url = f"{tapis_auth.TAPIS_BASE_URL}/v3/files/content/{system}{path}"
     try:
-        resp = httpx.get(url, headers={"X-Tapis-Token": token}, timeout=60)
+        # streamed to disk: a GeoPackage can be hundreds of MB
+        with httpx.stream("GET", url, headers={"X-Tapis-Token": token},
+                          timeout=httpx.Timeout(60, read=300)) as resp:
+            if resp.status_code == 401:
+                raise HTTPException(status_code=401, detail="Tapis rejected the token (expired or unauthorized).")
+            if resp.status_code == 404:
+                raise HTTPException(status_code=404, detail="GeoPackage not found on Tapis storage.")
+            if resp.status_code != 200:
+                raise HTTPException(status_code=502, detail=f"Tapis download failed (HTTP {resp.status_code}).")
+            with open(dest_path, "wb") as f:
+                for chunk in resp.iter_bytes(1 << 20):
+                    f.write(chunk)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Could not reach Tapis: {type(e).__name__}")
-    if resp.status_code == 401:
-        raise HTTPException(status_code=401, detail="Tapis rejected the token (expired or unauthorized).")
-    if resp.status_code == 404:
-        raise HTTPException(status_code=404, detail="GeoPackage not found on Tapis storage.")
-    if resp.status_code != 200:
-        raise HTTPException(status_code=502, detail=f"Tapis download failed (HTTP {resp.status_code}).")
-    with open(dest_path, "wb") as f:
-        f.write(resp.content)
+
+
+# The map viewer asks for the layer list, the 'missing' table and every layer
+# at once, and each request used to download the whole GeoPackage again. A
+# local copy is kept per (user, location) for a few minutes instead; a per-key
+# lock makes concurrent requests share one download. Keyed by user so nobody
+# reads a file through someone else's Tapis permissions.
+_GPKG_CACHE_DIR = os.path.join(tempfile.gettempdir(), "wo_gpkg_cache")
+_GPKG_CACHE_TTL_S = 600
+_gpkg_locks: dict = {}
+_gpkg_locks_guard = threading.Lock()
+
+
+def _cached_gpkg(system: str, path: str, user: AppUser, db: Session) -> str:
+    """Local path of the GeoPackage at (system, path), downloading it at most once per TTL."""
+    from engine import local_import
+    local_run = local_import.run_id_for_system(system)
+    if local_run is not None:
+        # an imported run's packed files live on this backend, not on Tapis
+        # (same owner scoping as _find_gpkg_producing_node)
+        if not db.query(PipelineRun).filter(PipelineRun.run_id == local_run,
+                                            PipelineRun.user_id == user.user_id).first():
+            raise HTTPException(status_code=404, detail="Run not found")
+        try:
+            target = local_import.stored_path(local_run, path)
+        except FileNotFoundError:
+            target = None
+        if target is None or not target.is_file():
+            raise HTTPException(status_code=404, detail="GeoPackage not found in this run's uploaded files.")
+        return str(target)
+    os.makedirs(_GPKG_CACHE_DIR, exist_ok=True)
+    key = hashlib.sha256(f"{user.user_id}|{system}|{path}".encode()).hexdigest()
+    local = os.path.join(_GPKG_CACHE_DIR, f"{key}.gpkg")
+    with _gpkg_locks_guard:
+        lock = _gpkg_locks.setdefault(key, threading.Lock())
+    with lock:
+        if os.path.exists(local) and time.time() - os.path.getmtime(local) < _GPKG_CACHE_TTL_S:
+            return local
+        tmp = f"{local}.{threading.get_ident()}.part"
+        try:
+            _fetch_gpkg_at(system, path, user, db, tmp)
+            os.replace(tmp, local)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    _evict_stale_gpkgs()
+    return local
+
+
+def _evict_stale_gpkgs() -> None:
+    now = time.time()
+    for name in os.listdir(_GPKG_CACHE_DIR):
+        p = os.path.join(_GPKG_CACHE_DIR, name)
+        try:
+            if name.endswith(".gpkg") and now - os.path.getmtime(p) > 2 * _GPKG_CACHE_TTL_S:
+                os.remove(p)
+        except OSError:
+            pass  # another request removed or replaced it
 
 
 def _list_layer_names(gpkg_path: str) -> list:
@@ -212,31 +283,27 @@ def _list_layer_names(gpkg_path: str) -> list:
 
 
 def _list_labels_at(system: str, path: str, user: AppUser, db: Session) -> dict:
-    with tempfile.TemporaryDirectory() as tmp:
-        gpkg_path = os.path.join(tmp, "geo.gpkg")
-        _fetch_gpkg_at(system, path, user, db, gpkg_path)
-        try:
-            labels = _list_layer_names(gpkg_path)
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Could not read GeoPackage: {e}")
+    gpkg_path = _cached_gpkg(system, path, user, db)
+    try:
+        labels = _list_layer_names(gpkg_path)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not read GeoPackage: {e}")
     return {"labels": labels}
 
 
 def _list_missing_at(system: str, path: str, user: AppUser, db: Session) -> dict:
     """See list_missing's docstring for the 'missing' layer-name assumption."""
-    with tempfile.TemporaryDirectory() as tmp:
-        gpkg_path = os.path.join(tmp, "geo.gpkg")
-        _fetch_gpkg_at(system, path, user, db, gpkg_path)
-        try:
-            layer_names = set(_list_layer_names(gpkg_path))
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Could not read GeoPackage: {e}")
-        if "missing" not in layer_names:
-            return {"missing": []}
-        try:
-            df = gpd.read_file(gpkg_path, layer="missing")
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Could not read 'missing' layer: {e}")
+    gpkg_path = _cached_gpkg(system, path, user, db)
+    try:
+        layer_names = set(_list_layer_names(gpkg_path))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not read GeoPackage: {e}")
+    if "missing" not in layer_names:
+        return {"missing": []}
+    try:
+        df = gpd.read_file(gpkg_path, layer="missing")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not read 'missing' layer: {e}")
     records = df.drop(columns=[c for c in ("geometry",) if c in df.columns]).to_dict(orient="records")
     return {"missing": records}
 
@@ -266,30 +333,38 @@ def _read_layer(gpkg_path: str, label: str):
         raise HTTPException(status_code=404, detail=f"Layer '{label}' not found or unreadable: {e}")
 
 
-def _geojson_at(system: str, path: str, label: str, user: AppUser, db: Session) -> Response:
-    with tempfile.TemporaryDirectory() as tmp:
-        gpkg_path = os.path.join(tmp, "geo.gpkg")
-        _fetch_gpkg_at(system, path, user, db, gpkg_path)
-        gdf = _read_layer(gpkg_path, label)
-        # gdf.to_json() -> stdlib json.dumps under the hood, which doesn't know
-        # how to serialize pandas.Timestamp (or any other non-plain-Python
-        # scalar a GeoPackage attribute column can hold — e.g. a DATE/DATETIME
-        # field, as in OGC's own gdal_sample.gpkg conformance fixture).
-        # default=str stringifies anything json.dumps doesn't recognize,
-        # instead of failing the whole layer over one odd column.
-        try:
-            geojson_str = json.dumps(gdf.__geo_interface__, default=str)
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Could not convert layer '{label}' to GeoJSON: {e}")
-    return Response(content=geojson_str, media_type="application/json")
+# 7 decimal places of a degree is ~1 cm on the ground: finer than any layer here
+# is accurate to, and it roughly halves the size of the coordinate text.
+GEOJSON_DECIMALS = 7
+
+
+def _geojson_at(system: str, path: str, label: str, user: AppUser, db: Session,
+                accept_encoding: str = "") -> Response:
+    gpkg_path = _cached_gpkg(system, path, user, db)
+    gdf = _read_layer(gpkg_path, label)
+    if gdf.crs is not None and gdf.crs.is_geographic and len(gdf):
+        gdf.geometry = shapely.transform(gdf.geometry.values, lambda c: np.round(c, GEOJSON_DECIMALS))
+    # gdf.to_json() -> stdlib json.dumps under the hood, which doesn't know
+    # how to serialize pandas.Timestamp (or any other non-plain-Python
+    # scalar a GeoPackage attribute column can hold — e.g. a DATE/DATETIME
+    # field, as in OGC's own gdal_sample.gpkg conformance fixture).
+    # default=str stringifies anything json.dumps doesn't recognize,
+    # instead of failing the whole layer over one odd column.
+    try:
+        geojson_str = json.dumps(gdf.__geo_interface__, default=str, separators=(",", ":"))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not convert layer '{label}' to GeoJSON: {e}")
+    body = geojson_str.encode()
+    if "gzip" in accept_encoding and len(body) > 64 * 1024:
+        return Response(content=gzip.compress(body, compresslevel=5), media_type="application/json",
+                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+    return Response(content=body, media_type="application/json")
 
 
 def _export_shapefile_zip_at(system: str, path: str, label: str, user: AppUser, db: Session, zip_stem: str) -> Response:
+    gpkg_path = _cached_gpkg(system, path, user, db)
+    gdf = _read_layer(gpkg_path, label)
     with tempfile.TemporaryDirectory() as tmp:
-        gpkg_path = os.path.join(tmp, "geo.gpkg")
-        _fetch_gpkg_at(system, path, user, db, gpkg_path)
-        gdf = _read_layer(gpkg_path, label)
-
         shp_dir = os.path.join(tmp, "shp")
         os.makedirs(shp_dir, exist_ok=True)
         shp_path = os.path.join(shp_dir, f"{label}.shp")
@@ -314,11 +389,9 @@ def _export_shapefile_zip_at(system: str, path: str, label: str, user: AppUser, 
 
 
 def _raw_gpkg_response_at(system: str, path: str, user: AppUser, db: Session, filename: str) -> Response:
-    with tempfile.TemporaryDirectory() as tmp:
-        gpkg_path = os.path.join(tmp, "geo.gpkg")
-        _fetch_gpkg_at(system, path, user, db, gpkg_path)
-        with open(gpkg_path, "rb") as f:
-            data = f.read()
+    gpkg_path = _cached_gpkg(system, path, user, db)
+    with open(gpkg_path, "rb") as f:
+        data = f.read()
     return Response(
         content=data,
         media_type="application/geopackage+sqlite3",
@@ -376,11 +449,11 @@ def list_missing(run_id: int, db: Session = Depends(get_db), user: AppUser = Dep
 
 
 @router.get("/geojson/{label}")
-def get_geojson(run_id: int, label: str, db: Session = Depends(get_db), user: AppUser = Depends(_current_user)):
+def get_geojson(run_id: int, label: str, request: Request, db: Session = Depends(get_db), user: AppUser = Depends(_current_user)):
     """Read a GeoPackage layer and convert it to GeoJSON on demand — this is what
     the Leaflet map consumes; raw GeoPackage bytes are never returned here."""
     system, path = _gpkg_tapis_location(run_id, db, user)
-    return _geojson_at(system, path, label, user, db)
+    return _geojson_at(system, path, label, user, db, request.headers.get("accept-encoding", ""))
 
 
 @router.get("/download/{label}")
@@ -435,9 +508,9 @@ def preview_missing(uri: str, db: Session = Depends(get_db), user: AppUser = Dep
 
 
 @preview_router.get("/geojson/{label}")
-def preview_geojson(label: str, uri: str, db: Session = Depends(get_db), user: AppUser = Depends(_current_user)):
+def preview_geojson(label: str, uri: str, request: Request, db: Session = Depends(get_db), user: AppUser = Depends(_current_user)):
     system, path = _resolve_uri_param(uri)
-    return _geojson_at(system, path, label, user, db)
+    return _geojson_at(system, path, label, user, db, request.headers.get("accept-encoding", ""))
 
 
 @preview_router.get("/download/{label}")
