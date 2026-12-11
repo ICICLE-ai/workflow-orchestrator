@@ -19,6 +19,14 @@ LAYERS (all EPSG:4326)
   spray_area      Polygon  NEW: dissolved cells to spray, one row per decision
   no_spray_area   Polygon  NEW: boundary minus spray area
   image_footprints Polygon NEW: ground outline of every image
+  spray_legend    (table)  NEW: one row per spray decision: threshold, rate, cells, volume
+
+RATES (optional): --spray-rates with --rate-mode fraction (shares of --label-rate)
+or absolute (in --rate-unit) add rate_fraction, rate, volume, rate_unit to
+spray_zones and rate, volume to spray_area, and print the total volume and the
+saving against blanket spraying at --label-rate. Without them nothing changes.
+  e.g. --spray-metric area --spray-mode custom --spray-levels Low Medium High
+       --spray-thresholds 0.01 25 50 --spray-rates 1 3 5 --rate-mode absolute
 
 plus <outdir>/geolocation_report.csv: per image, which value was used for every
 geometry field and where it came from (CSV / XMP / EXIF / filename / track /
@@ -91,6 +99,9 @@ MAX_OFFSET_M = 1000.0            # program bound, as in the ray-method write-up
 FULL_FRAME_DIAG_MM = 43.2666     # 35 mm-equivalent diagonal
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".tif", ".tiff")
 OUT_CRS = "EPSG:4326"
+# square metres per unit area of each rate unit; volume = rate * area_m2 / this
+RATE_UNIT_M2 = {"gal/acre": 4046.8564224, "L/ha": 10000.0}
+RATE_VOLUME_UNIT = {"gal/acre": "gal", "L/ha": "L"}
 
 # EXIF tag ids
 T_ORIENTATION = 0x0112
@@ -843,6 +854,60 @@ def spray_decision_custom(count, levels, thresholds):
     return decision
 
 
+def rate_table(args):
+    """spray_decision -> (rate_fraction, rate or None), or None when no rate was asked for.
+
+    custom + --spray-rates: one entry per level. fraction mode multiplies by
+    --label-rate (rate is None without it); absolute mode takes the rates as given.
+    binary + --label-rate: sprayed cells ("Yes") get the label rate."""
+    table = {"No": (0.0, 0.0)}
+    if args.spray_rates:
+        for level, value in zip(args.spray_levels, args.spray_rates):
+            if args.rate_mode == "absolute":
+                frac = value / args.label_rate if args.label_rate else None
+                table[level] = (frac, value)
+            else:
+                table[level] = (value, value * args.label_rate if args.label_rate is not None else None)
+        return table
+    if args.spray_mode == "binary" and args.label_rate is not None:
+        table["Yes"] = (1.0, args.label_rate)
+        return table
+    return None
+
+
+def legend_rows(args, gcells, rates):
+    """One row per spray decision, lowest first, ending with the highest level:
+    what it means (metric, threshold) and how much was applied. Written to the
+    GeoPackage as the non-spatial 'spray_legend' table so a viewer can label the
+    map from the file itself rather than from settings it may not have."""
+    area = args.spray_metric == "area"
+    unit = "% cover" if area else "detections"
+    if args.spray_mode == "custom":
+        names = list(args.spray_levels)
+        mins = list(args.spray_thresholds)
+    else:
+        names = ["Yes"]
+        mins = [args.min_weed_percent if area else 1]
+    rows = [{"level_index": 0, "spray_decision": "No", "threshold_min": None,
+             "threshold_max": mins[0] if mins else None}]
+    for i, (name, lo) in enumerate(zip(names, mins)):
+        rows.append({"level_index": i + 1, "spray_decision": name, "threshold_min": lo,
+                     "threshold_max": mins[i + 1] if i + 1 < len(mins) else None})
+    have_vol = len(gcells) and "volume" in gcells.columns
+    for row in rows:
+        row["metric"] = args.spray_metric
+        row["metric_unit"] = unit
+        sel = gcells[gcells["spray_decision"] == row["spray_decision"]] if len(gcells) else gcells
+        row["cell_count"] = int(len(sel))
+        row["area_m2"] = round(float(sel.geometry.area.sum()), 2) if len(sel) else 0.0
+        frac, rate = (rates or {}).get(row["spray_decision"], (None, None))
+        row["rate_fraction"] = frac
+        row["rate"] = rate
+        row["rate_unit"] = args.rate_unit if rates else None
+        row["volume"] = round(float(sel["volume"].sum()), 4) if have_vol and len(sel) else (0.0 if have_vol else None)
+    return rows
+
+
 # ---------------------------------------------------------------------------
 # Layers
 # ---------------------------------------------------------------------------
@@ -1052,12 +1117,44 @@ def parse_args(argv=None):
     q.add_argument("--footprint-scope", choices=["all", "annotated"], default="all",
                    help="Footprints for every image found, or only images with detections")
 
+    r = p.add_argument_group("application rates (all optional; without them no rate columns are written)")
+    r.add_argument("--spray-rates", nargs="*", type=float, default=[],
+                   help="custom mode: one rate per --spray-levels entry (see --rate-mode)")
+    r.add_argument("--rate-mode", choices=["fraction", "absolute"], default="fraction",
+                   help="fraction: rates are shares of --label-rate (e.g. 0.2 0.6 1); "
+                        "absolute: rates are in --rate-unit (e.g. 1 3 5)")
+    r.add_argument("--label-rate", type=float, default=None,
+                   help="Full / blanket rate in --rate-unit. Optional with --rate-mode absolute "
+                        "(defaults to the highest rate). In binary mode it is the rate for sprayed cells")
+    r.add_argument("--rate-unit", choices=list(RATE_UNIT_M2), default="gal/acre",
+                   help="Unit of the rates; cell volumes are in gallons (gal/acre) or litres (L/ha)")
+
     args = p.parse_args(argv)
     if args.spray_mode == "custom":
         if len(args.spray_levels) != len(args.spray_thresholds):
             p.error("--spray-levels and --spray-thresholds must have the same count")
         if not args.spray_levels:
             p.error("--spray-mode custom requires --spray-levels and --spray-thresholds")
+        increasing = all(b > a for a, b in zip(args.spray_thresholds, args.spray_thresholds[1:]))
+        if not increasing:
+            if args.spray_rates:
+                p.error("--spray-thresholds must be increasing when --spray-rates is given")
+            # Accepted before rates existed; kept running so old templates still work.
+            warn("--spray-thresholds are not increasing; a cell gets the last level it reaches "
+                 "in the order given.")
+    if args.spray_rates:
+        if args.spray_mode != "custom":
+            p.error("--spray-rates needs --spray-mode custom")
+        if len(args.spray_rates) != len(args.spray_levels):
+            p.error("--spray-rates needs one rate per --spray-levels entry")
+        if any(x < 0 for x in args.spray_rates):
+            p.error("--spray-rates must not be negative")
+    if args.rate_mode == "absolute" and not args.spray_rates:
+        p.error("--rate-mode absolute needs --spray-rates")
+    if args.label_rate is not None and args.label_rate <= 0:
+        p.error("--label-rate must be positive")
+    if args.rate_mode == "absolute" and args.label_rate is None:
+        args.label_rate = max(args.spray_rates) or None
     if not args.imagedir and not args.metadata_csv:
         p.error("give --imagedir, --metadata-csv, or both")
     if args.boundary_mode is None:
@@ -1279,14 +1376,36 @@ def main(argv=None):
         gcells = empty_gdf(["cell_id", "geometry", "detection_count", "spray_decision", "area_m2",
                    "grid_col", "grid_row", "grid_epsg", "grid_cell_m"]).to_crs(utm)
 
+    # application rates: only when asked for, so a v1/v2 command line keeps its columns
+    rates = rate_table(args)
+    rate_cols = []
+    if rates is not None:
+        unknown = sorted(set(gcells["spray_decision"]) - set(rates)) if len(gcells) else []
+        if unknown:
+            warn(f"no rate for decision(s) {unknown}; their rate is left empty")
+        gcells["rate_fraction"] = gcells["spray_decision"].map(lambda d: (rates.get(d) or (None, None))[0])
+        rate_cols = ["rate_fraction"]
+        if all(rv is not None for _, rv in rates.values()):
+            gcells["rate"] = gcells["spray_decision"].map(lambda d: (rates.get(d) or (None, None))[1])
+            gcells["volume"] = (gcells["rate"] * gcells.geometry.area / RATE_UNIT_M2[args.rate_unit]).round(4)
+            gcells["rate_unit"] = args.rate_unit
+            rate_cols += ["rate", "volume", "rate_unit"]
+        else:
+            warn("--rate-mode fraction without --label-rate: only rate_fraction is written (no rate/volume)")
+
     t0 = stage(f"Built field outline and {len(gcells)} grid cell(s)", t0)
     # spray / no-spray areas
     spray_rows = []
     sprayed = gcells[gcells["spray_decision"] != "No"] if len(gcells) else gcells
     for decision, grp in (sprayed.groupby("spray_decision") if len(sprayed) else []):
         geom = unary_union(list(grp.geometry))
-        spray_rows.append({"geometry": geom, "spray_decision": decision,
-                           "cell_count": len(grp), "area_m2": round(geom.area, 2)})
+        row = {"geometry": geom, "spray_decision": decision,
+               "cell_count": len(grp), "area_m2": round(geom.area, 2)}
+        if "volume" in gcells.columns:
+            row["rate"] = rates[decision][1] if decision in rates else None
+            row["volume"] = round(float(grp["volume"].sum()), 4)
+            row["rate_unit"] = args.rate_unit
+        spray_rows.append(row)
     spray_union = unary_union([r["geometry"] for r in spray_rows]) if spray_rows else None
     if boundary_utm is not None and clip:
         no_spray = boundary_utm.difference(spray_union) if spray_union is not None else boundary_utm
@@ -1303,7 +1422,7 @@ def main(argv=None):
 
     cell_cols = ["cell_id", "detection_count", "spray_decision", "area_m2",
                  "grid_col", "grid_row", "grid_epsg", "grid_cell_m"] + \
-        (["weed_area_m2", "weed_fraction"] if "weed_fraction" in gcells.columns else [])
+        (["weed_area_m2", "weed_fraction"] if "weed_fraction" in gcells.columns else []) + rate_cols
     gdf_cells = gcells.to_crs(OUT_CRS)[cell_cols + ["geometry"]] \
         if len(gcells) else empty_gdf(["cell_id", "geometry", "detection_count", "spray_decision", "area_m2",
                    "grid_col", "grid_row", "grid_epsg", "grid_cell_m"])
@@ -1323,7 +1442,8 @@ def main(argv=None):
     gdf_boundary = out([{"geometry": boundary_utm, "name": "farm_boundary", "source": boundary_src,
                          "area_m2": round(boundary_utm.area, 2)}] if boundary_utm is not None else [],
                        ["geometry", "name", "source", "area_m2"])
-    gdf_spray = out(spray_rows, ["geometry", "spray_decision", "cell_count", "area_m2"])
+    gdf_spray = out(spray_rows, ["geometry", "spray_decision", "cell_count", "area_m2"]
+                    + (["rate", "volume", "rate_unit"] if "volume" in gcells.columns else []))
     gdf_nospray = out(no_spray_rows, ["geometry", "name", "area_m2"])
     gdf_fp = gpd.GeoDataFrame(footprints, geometry="geometry", crs=OUT_CRS) if footprints \
         else empty_gdf(["geometry", "source_img", "method"])
@@ -1341,6 +1461,13 @@ def main(argv=None):
         gdf_polys.to_file(gpkg_path, layer="detection_polygons", driver="GPKG")
     if gdf_patches is not None:
         gdf_patches.to_file(gpkg_path, layer="weed_patches", driver="GPKG")
+    legend = legend_rows(args, gcells, rates)
+    try:
+        import pandas as pd
+        import pyogrio
+        pyogrio.write_dataframe(pd.DataFrame(legend), gpkg_path, layer="spray_legend", driver="GPKG")
+    except Exception as e:  # cosmetic: a viewer falls back to the run settings
+        warn(f"could not write the spray_legend table: {e}")
     write_report(os.path.join(args.outdir, "geolocation_report.csv"), metas.values(), det_counts)
 
     methods = defaultdict(int)
@@ -1359,6 +1486,18 @@ def main(argv=None):
     if gdf_patches is not None:
         print(f"  weed_patches     : {len(gdf_patches)} merged, {weed_union.area:.1f} m2")
     print(f"  geolocation      : " + ", ".join(f"{k}={v}" for k, v in sorted(methods.items())))
+    if "volume" in gcells.columns and len(gcells):
+        vu = RATE_VOLUME_UNIT[args.rate_unit]
+        total = float(gcells["volume"].sum())
+        print(f"  spray volume     : {total:.2f} {vu} total")
+        for row in legend[1:]:
+            print(f"    {row['spray_decision']:<14}: {row['cell_count']} cell(s), "
+                  f"rate {row['rate']:g} {args.rate_unit}, {row['volume']:.2f} {vu}")
+        if args.label_rate:
+            blanket = args.label_rate * float(gcells.geometry.area.sum()) / RATE_UNIT_M2[args.rate_unit]
+            saved = 100.0 * (1 - total / blanket) if blanket > 0 else 0.0
+            print(f"  blanket spraying : {blanket:.2f} {vu} at {args.label_rate:g} {args.rate_unit} "
+                  f"over all {len(gcells)} cell(s) -> {saved:.1f}% saved")
     if assumed_yaw:
         warn(f"{assumed_yaw} image(s) had no yaw; 0 (image top = north) was assumed -- "
              f"see geolocation_report.csv, or use --yaw-from-track / --require-yaw")

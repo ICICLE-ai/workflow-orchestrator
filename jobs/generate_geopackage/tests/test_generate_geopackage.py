@@ -309,6 +309,70 @@ check("no AGL/intrinsics -> footprint, with reason", r["method"] == "footprint" 
 check("assumed yaw is labelled, not silent", r["yaw_source"].startswith("assumed"), r["yaw_source"])
 shutil.rmtree(d)
 
+# 11. application rates: per-cell rate and volume, legend table, totals, input checks
+d = case_dir()
+make_image(os.path.join(d, "img", "r.jpg"),
+           xmp={"Camera:Yaw": 0, "Camera:Pitch": 0, "Camera:Roll": 0, "Camera:AboveGroundAltitude": 30})
+write_json(os.path.join(d, "det.json"), [("r.jpg", box_at(600, 600)), ("r.jpg", box_at(610, 610)),
+                                         ("r.jpg", box_at(3500, 2600))])
+bnd = gpd.GeoSeries.from_xy([LON0], [LAT0], crs="EPSG:4326").to_crs(32617).buffer(40, cap_style=3).to_crs(4326)
+gpd.GeoDataFrame(geometry=bnd).to_file(os.path.join(d, "field.geojson"), driver="GeoJSON")
+base = ["--json", os.path.join(d, "det.json"), "--imagedir", os.path.join(d, "img"),
+        "--boundary-file", os.path.join(d, "field.geojson"), "--grid-width", "15", "--grid-height", "15",
+        "--geolocation", "auto", "--spray-mode", "custom", "--spray-levels", "Low", "High",
+        "--spray-thresholds", "1", "2"]
+out_plain = os.path.join(d, "plain")
+run(NEW, base + ["--outdir", out_plain])
+sz0 = gpd.read_file(os.path.join(out_plain, "output.gpkg"), layer="spray_zones")
+check("no rates given: no rate columns (unchanged schema)",
+      not ({"rate", "volume", "rate_fraction"} & set(sz0.columns)), str(sorted(sz0.columns)))
+
+out_abs = os.path.join(d, "abs")
+res = run(NEW, base + ["--outdir", out_abs, "--spray-rates", "1", "5", "--rate-mode", "absolute",
+                       "--rate-unit", "gal/acre"])
+g = os.path.join(out_abs, "output.gpkg")
+sz = gpd.read_file(g, layer="spray_zones")
+sa = gpd.read_file(g, layer="spray_area")
+by = {r.spray_decision: r for r in sz.itertuples()}
+hi = sz[sz.spray_decision == "High"]
+lo = sz[sz.spray_decision == "Low"]
+check("rates: one High and one Low cell", len(hi) == 1 and len(lo) == 1, f"High {len(hi)}, Low {len(lo)}")
+check("rates: High = 5, Low = 1, No = 0 gal/acre",
+      set(hi.rate) == {5} and set(lo.rate) == {1} and set(sz[sz.spray_decision == "No"].rate) == {0})
+exp_vol = float((sz.rate * sz.to_crs(32617).area / 4046.8564224).sum())
+check("rates: volume = rate x area (gal)", abs(sz.volume.sum() - exp_vol) < 1e-3, f"{sz.volume.sum():.4f} vs {exp_vol:.4f}")
+check("rates: label rate defaults to the highest rate (rate_fraction High = 1)", set(hi.rate_fraction) == {1.0})
+check("rates: spray_area carries rate and volume",
+      {"rate", "volume"} <= set(sa.columns) and abs(sa.volume.sum() - sz.volume.sum()) < 1e-3)
+check("rates: total volume and saving printed", "spray volume" in res.stdout and "% saved" in res.stdout,
+      [ln.strip() for ln in res.stdout.splitlines() if "volume" in ln or "saved" in ln][:2])
+leg = gpd.read_file(g, layer="spray_legend")
+check("spray_legend table: No, Low, High with rates",
+      list(leg.spray_decision) == ["No", "Low", "High"] and list(leg.rate) == [0, 1, 5], str(list(leg.spray_decision)))
+
+out_frac = os.path.join(d, "frac")
+run(NEW, base + ["--outdir", out_frac, "--spray-rates", "0.2", "1", "--label-rate", "5"])
+szf = gpd.read_file(os.path.join(out_frac, "output.gpkg"), layer="spray_zones")
+check("fraction mode: 0.2 x 5 = 1, 1 x 5 = 5", set(szf[szf.spray_decision == "Low"].rate) == {1}
+      and set(szf[szf.spray_decision == "High"].rate) == {5})
+
+
+def refused(extra):
+    r = subprocess.run([sys.executable, NEW] + base + ["--outdir", os.path.join(d, "bad")] + extra,
+                       capture_output=True, text=True)
+    return r.returncode != 0
+
+
+check("refused: rates count differs from levels", refused(["--spray-rates", "1"]))
+check("refused: absolute mode without rates", refused(["--rate-mode", "absolute"]))
+bad_th = [a if a not in ("1", "2") else {"1": "3", "2": "2"}[a] for a in base]
+r = subprocess.run([sys.executable, NEW] + bad_th + ["--outdir", os.path.join(d, "bad2"), "--spray-rates", "1", "5"],
+                   capture_output=True, text=True)
+check("refused: thresholds not increasing with rates", r.returncode != 0)
+r = subprocess.run([sys.executable, NEW] + bad_th + ["--outdir", os.path.join(d, "bad3")], capture_output=True, text=True)
+check("old templates: non-increasing thresholds without rates still run (warning)", r.returncode == 0)
+shutil.rmtree(d)
+
 failed = [n for n, ok, _ in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
 sys.exit(1 if failed else 0)

@@ -51,6 +51,32 @@ python generate_flight_plan.py \
     --battery-time-min 20 \
     --battery-reserve-pct 20 \
     --home-lat 40.01300 --home-lon -83.04300
+
+GRADED RATES
+------------
+The GeoPackage step decides each cell's spray level (spray_decision, e.g.
+Low / Medium / High); this script decides how much to spray per level:
+
+    --level-rates Low=1 Medium=3 High=5 [--rate-unit gal/acre|L/ha]
+
+Every cell gets its level's rate; cells are grouped by rate before
+dissolving, and each zone is flown at the speed that delivers its rate with
+the fixed nozzle flow (--rate-control speed, default) or at one speed with the
+flow adjusted per zone (--rate-control flow). A level with rate 0 is not
+flown; a sprayed level with no rate given uses --dispersion-rate-gpa (with a
+warning). In binary mode the only sprayed level is "Yes".
+
+Without --level-rates, a "rate" column already in spray_zones (GeoPackages
+made with generate_geopackage.py --spray-rates) is used; without either,
+every zone uses --dispersion-rate-gpa, as before. The total spray volume is
+the sum of the cells' volumes (rate x cell area), reported with the tank loads
+and refills it needs.
+
+HOME
+----
+--home-lat/--home-lon are optional: left out (or 0, 0) the home point is the
+field centre (farm_boundary centroid, else the spray zones'). A home point more
+than 2 km from the field is reported as a warning.
 """
 
 import argparse
@@ -64,6 +90,11 @@ from shapely.affinity import rotate as shapely_rotate
 
 
 FEET_PER_DEGREE_LAT = 364_000.0
+GAL_PER_L = 1 / 3.785411784
+GPA_PER_LHA = 0.106907      # 1 L/ha in gal/acre
+RATE_UNIT_M2 = {"gal/acre": 4046.8564224, "L/ha": 10000.0}   # area one rate unit refers to
+RATE_VOLUME_UNIT = {"gal/acre": "gal", "L/ha": "L"}
+FAR_HOME_FT = 2000 / 0.3048  # 2 km
 
 
 # ---------------------------------------------------------------------------
@@ -98,18 +129,110 @@ def distance_ft(p1, p2, ref_lat):
 # Load farm_output.gpkg and dissolve spray zones into contiguous polygons
 # ---------------------------------------------------------------------------
 
-def load_spray_zone_polygons(gpkg_path):
+def cell_rates_gpa(cells):
+    """Per-cell rate in gal/acre from spray_zones' "rate" (+ "rate_unit"), or
+    None when the GeoPackage has no rates (older GeoPackages, or no --spray-rates)."""
+    if "rate" not in cells.columns or cells["rate"].isna().all():
+        return None
+    factor = 1.0
+    if "rate_unit" in cells.columns:
+        factor = cells["rate_unit"].map(lambda u: GPA_PER_LHA if u == "L/ha" else 1.0)
+    return cells["rate"].astype(float) * factor
+
+
+def parse_level_rates(tokens):
+    """['Low=1', 'High=5'] -> {'Low': 1.0, 'High': 5.0}; SystemExit on a bad entry."""
+    rates = {}
+    for tok in tokens:
+        name, sep, value = str(tok).partition("=")
+        name = name.strip()
+        try:
+            rate = float(value)
+        except ValueError:
+            rate = None
+        if not sep or not name or rate is None or rate != rate:
+            raise SystemExit(f"--level-rates: '{tok}' is not LEVEL=RATE (e.g. High=5).")
+        if rate < 0:
+            raise SystemExit(f"--level-rates: rate for '{name}' must not be negative.")
+        if name in rates:
+            raise SystemExit(f"--level-rates: level '{name}' is given twice.")
+        rates[name] = rate
+    return rates
+
+
+def apply_level_rates(cells, level_rates, rate_unit, dispersion_rate_gpa, warnings):
+    """Set each cell's rate / rate_unit / volume from its spray_decision.
+    Replaces any rates the GeoPackage carried. Returns the new cells frame."""
+    cells = cells.copy()
+    decisions = set(cells["spray_decision"].dropna()) if len(cells) else set()
+    sprayed = sorted(d for d in decisions if d != "No")
+    for name in sorted(set(level_rates) - decisions):
+        if name == "No":
+            continue
+        warnings.append(f"Level '{name}' has a rate but no cell in the GeoPackage has it "
+                        f"(levels present: {', '.join(sprayed) or 'none'}).")
+    if level_rates.get("No"):
+        warnings.append("A rate for 'No' is ignored: 'No' cells are never sprayed.")
+    fallback = dispersion_rate_gpa / (GPA_PER_LHA if rate_unit == "L/ha" else 1.0)
+    missing = [d for d in sprayed if d not in level_rates]
+    if missing:
+        warnings.append(f"No rate given for level(s) {', '.join(missing)}; planned at the dispersion rate "
+                        f"{dispersion_rate_gpa:g} gal/acre.")
+    if "rate" in cells.columns and cells["rate"].notna().any():
+        print("Level rates replace the rates stored in the GeoPackage.")
+    rate_of = {d: level_rates.get(d, fallback) for d in sprayed}
+    rate_of["No"] = 0.0
+    cells["rate"] = cells["spray_decision"].map(rate_of).astype(float)
+    cells["rate_unit"] = rate_unit
+    if "area_m2" in cells.columns:
+        cells["volume"] = cells["rate"] * cells["area_m2"].astype(float) / RATE_UNIT_M2[rate_unit]
+    elif "volume" in cells.columns:
+        cells = cells.drop(columns=["volume"])   # stale; volume falls back to rate x zone area
+    return cells
+
+
+def planned_volume(cells):
+    """(total, unit, total_gal) of the "volume" column over sprayed cells, or None."""
+    if "volume" not in cells.columns or cells["volume"].isna().all():
+        return None
+    active = cells[cells["spray_decision"] != "No"]
+    total = float(active["volume"].fillna(0).sum())
+    unit = "gal"
+    if "rate_unit" in cells.columns and (active["rate_unit"] == "L/ha").any():
+        unit = "L"
+    return total, unit, (total * GAL_PER_L if unit == "L" else total)
+
+
+def load_spray_zone_polygons(gpkg_path, cells=None):
     """
-    Returns a list of dicts: {polygon (shapely, lat/lon), decision, area_acres}
-    One entry per contiguous dissolved zone (spray_decision != "No").
+    Returns a list of dicts: {polygon (shapely, lat/lon), decision, area_acres, rate_gpa}
+    One entry per contiguous dissolved zone (spray_decision != "No"). When the
+    cells carry rates, cells are grouped by rate first, so each zone has one
+    rate; otherwise rate_gpa is None (the uniform --dispersion-rate-gpa applies).
     """
-    cells = gpd.read_file(gpkg_path, layer="spray_zones")
+    if cells is None:
+        cells = gpd.read_file(gpkg_path, layer="spray_zones")
     active = cells[cells["spray_decision"] != "No"].copy()
 
     if active.empty:
         return []
 
-    dissolved = active.dissolve()
+    rates = cell_rates_gpa(active)
+    if rates is None:
+        groups = [(None, active)]
+    else:
+        active["_rate_gpa"] = rates.round(6)
+        groups = list(active.groupby("_rate_gpa", dropna=False))
+
+    results = []
+    for rate_gpa, group in groups:
+        rate = None if rate_gpa is None or rate_gpa != rate_gpa else float(rate_gpa)  # NaN -> None
+        results.extend(_zones_of(group, active, rate))
+    return results
+
+
+def _zones_of(group, active, rate_gpa):
+    dissolved = group.dissolve()
     zones = dissolved.explode(index_parts=False).reset_index(drop=True)
 
     results = []
@@ -121,7 +244,7 @@ def load_spray_zone_polygons(gpkg_path):
         # whichever original cells fall inside it, take the "worst" (most
         # severe / highest-priority) decision present, so custom-mode zones
         # with mixed bands never under-spray.
-        overlapping = active[active.intersects(poly)]
+        overlapping = group[group.intersects(poly)]
         decisions_present = overlapping["spray_decision"].unique().tolist()
 
         # Accurate area via local-ft projection (not naive degree^2)
@@ -138,9 +261,25 @@ def load_spray_zone_polygons(gpkg_path):
             "decisions_present": decisions_present,
             "area_acres": area_acres,
             "centroid": (centroid.y, centroid.x),
+            "rate_gpa": rate_gpa,
         })
 
     return results
+
+
+def field_centre(gpkg_path, cells):
+    """(lat, lon) of the farm_boundary centroid, else of the spray zones' cells."""
+    try:
+        fb = gpd.read_file(gpkg_path, layer="farm_boundary")
+        if len(fb) and not fb.geometry.is_empty.all():
+            geom = fb.geometry.union_all() if hasattr(fb.geometry, "union_all") else fb.geometry.unary_union
+            c = geom.centroid
+            return c.y, c.x
+    except Exception:
+        pass
+    geom = cells.geometry.union_all() if hasattr(cells.geometry, "union_all") else cells.geometry.unary_union
+    c = geom.centroid
+    return c.y, c.x
 
 
 # ---------------------------------------------------------------------------
@@ -250,18 +389,22 @@ def order_zones_nearest_neighbor(zones, home_lat, home_lon):
 # Assemble full raw waypoint sequence (transit + spray legs)
 # ---------------------------------------------------------------------------
 
-def assemble_raw_waypoints(ordered_zones, swath_ft, flight_height_ft):
+def assemble_raw_waypoints(ordered_zones, swath_ft, flight_height_ft, control=None):
     """
     Returns a flat list of {lat, lon, alt, spraying} dicts covering every
     zone in order, including the coverage path points for each zone.
     Transit between zones is implicit -- consumers connect consecutive
     points directly.
+
+    control (optional): zone -> {speed_fps, volume_gal_per_ft, rate_gpa,
+    speed_mph, flow_gpm}, attached to the zone's points for graded rates.
     """
     raw = []
     for zone in ordered_zones:
         path = generate_zone_coverage_path(zone["polygon"], swath_ft)
+        extra = control(zone) if control else {}
         for lat, lon in path:
-            raw.append({"lat": lat, "lon": lon, "alt": flight_height_ft, "spraying": True})
+            raw.append({"lat": lat, "lon": lon, "alt": flight_height_ft, "spraying": True, **extra})
 
     return raw
 
@@ -310,8 +453,8 @@ def segment_into_cycles(raw_waypoints, home_lat, home_lon,
         wp = raw_waypoints[i]
         seg_len_ft = distance_ft(current_pos, (wp["lat"], wp["lon"]), home_lat)
         spraying = wp["spraying"]
-        seg_time = seg_len_ft / (speed_fps if spraying else transit_speed_fps)
-        seg_vol = seg_len_ft * volume_gal_per_ft if spraying else 0.0
+        seg_time = seg_len_ft / (wp.get("speed_fps", speed_fps) if spraying else transit_speed_fps)
+        seg_vol = seg_len_ft * wp.get("volume_gal_per_ft", volume_gal_per_ft) if spraying else 0.0
 
         time_home_from_wp = distance_ft((wp["lat"], wp["lon"]), (home_lat, home_lon), home_lat) / transit_speed_fps
 
@@ -350,6 +493,7 @@ def segment_into_cycles(raw_waypoints, home_lat, home_lon,
             "lat": wp["lat"], "lon": wp["lon"], "alt": wp["alt"],
             "action": "SPRAY" if spraying else "TRANSIT",
             "spraying": spraying,
+            **{k: wp[k] for k in ("rate_gpa", "speed_mph", "flow_gpm") if k in wp},
         })
         current_cycle["cum_time"] += seg_time
         current_cycle["cum_volume"] += seg_vol
@@ -402,7 +546,8 @@ def write_flight_plan_json(cycles, outdir, meta):
                 "cum_time_s": round(cycle["cum_time"], 1),
                 "cum_volume_gal": round(cycle["cum_volume"], 2),
                 "waypoints": [
-                    {"seq": seq, "lat": wp["lat"], "lon": wp["lon"], "alt": wp["alt"], "action": wp["action"]}
+                    {"seq": seq, "lat": wp["lat"], "lon": wp["lon"], "alt": wp["alt"], "action": wp["action"],
+                     **{k: round(wp[k], 4) for k in ("rate_gpa", "speed_mph", "flow_gpm") if k in wp}}
                     for seq, wp in enumerate(cycle["waypoints"])
                 ],
             }
@@ -427,6 +572,8 @@ def write_flight_plan_gpkg(cycles, outdir):
                 "seq": seq,
                 "action": wp["action"],
                 "altitude": wp["alt"],
+                "rate_gpa": wp.get("rate_gpa"),
+                "speed_mph": wp.get("speed_mph"),
             })
 
     gdf_path = gpd.GeoDataFrame(path_rows, geometry="geometry", crs="EPSG:4326")
@@ -467,23 +614,114 @@ def main():
     parser.add_argument("--transit-speed-mph", type=float, default=None,
                          help="Speed during non-spraying transit legs (default: same as spray speed)")
 
-    parser.add_argument("--home-lat", type=float, required=True, help="Home/launch point latitude")
-    parser.add_argument("--home-lon", type=float, required=True, help="Home/launch point longitude")
+    parser.add_argument("--home-lat", type=float, default=None,
+                         help="Home/launch point latitude (default: field centre)")
+    parser.add_argument("--home-lon", type=float, default=None,
+                         help="Home/launch point longitude (default: field centre)")
+
+    g = parser.add_argument_group("graded rates (per spray level)")
+    g.add_argument("--level-rates", nargs="*", default=None, metavar="LEVEL=RATE",
+                   help="Rate per spray level, e.g. Low=1 Medium=3 High=5 (binary mode: Yes=2). "
+                        "Overrides rates stored in the GeoPackage.")
+    g.add_argument("--rate-unit", choices=["gal/acre", "L/ha"], default="gal/acre",
+                   help="Unit of --level-rates (default gal/acre)")
+    g.add_argument("--rate-control", choices=["speed", "flow"], default="speed",
+                   help="speed (default): fixed nozzle flow, ground speed set per zone; "
+                        "flow: one ground speed (from --dispersion-rate-gpa), flow set per zone")
+    g.add_argument("--min-rate-gpa", type=float, default=None,
+                   help="Warn when a zone's rate is below this (drone/product minimum volume)")
+    g.add_argument("--max-flow-gpm", type=float, default=None,
+                   help="flow control: warn when a zone needs more flow than this")
+    g.add_argument("--max-speed-mph", type=float, default=None,
+                   help="speed control: warn when a zone needs a faster ground speed than this")
 
     args = parser.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
 
-    zones = load_spray_zone_polygons(args.gpkg)
+    plan_warnings = []
+    cells = gpd.read_file(args.gpkg, layer="spray_zones")
+    level_rates = parse_level_rates(args.level_rates) if args.level_rates else None
+    if level_rates:
+        cells = apply_level_rates(cells, level_rates, args.rate_unit, args.dispersion_rate_gpa, plan_warnings)
+        print("Level rates: " + ", ".join(f"{k} = {v:g} {args.rate_unit}" for k, v in level_rates.items()))
+    zones = load_spray_zone_polygons(args.gpkg, cells)
     if not zones:
         raise SystemExit("No spray zones (spray_decision != 'No') found in the GeoPackage.")
 
     total_area_acres = sum(z["area_acres"] for z in zones)
     print(f"Found {len(zones)} spray zone(s), total area {total_area_acres:.2f} acres")
 
-    ordered_zones = order_zones_nearest_neighbor(zones, args.home_lat, args.home_lon)
-    raw_waypoints = assemble_raw_waypoints(ordered_zones, args.nozzle_swath_ft, args.flight_height_ft)
+    if args.home_lat is None or args.home_lon is None or (args.home_lat == 0 and args.home_lon == 0):
+        if (args.home_lat is None) != (args.home_lon is None):
+            raise SystemExit("Give both --home-lat and --home-lon, or neither (field centre).")
+        args.home_lat, args.home_lon = field_centre(args.gpkg, cells)
+        print(f"Home point: field centre {args.home_lat:.6f}, {args.home_lon:.6f}")
+    else:
+        clat, clon = field_centre(args.gpkg, cells)
+        far_ft = distance_ft((args.home_lat, args.home_lon), (clat, clon), clat)
+        if far_ft > FAR_HOME_FT:
+            plan_warnings.append(
+                f"Home point ({args.home_lat:.6f}, {args.home_lon:.6f}) is {far_ft * 0.3048 / 1000:.1f} km from "
+                f"the field centre ({clat:.6f}, {clon:.6f}). Check --home-lat/--home-lon, or leave them blank "
+                f"to start from the field centre.")
 
     speed_mph = compute_speed_mph(args.nozzle_flow_rate_gpm, args.dispersion_rate_gpa, args.nozzle_swath_ft)
+    graded = any(z["rate_gpa"] is not None for z in zones)
+    zone_rates = []
+    if graded:
+        kept = []
+        for z in zones:
+            if z["rate_gpa"] is None:
+                plan_warnings.append(f"A {z['area_acres']:.3f} acre zone has no rate in the GeoPackage; "
+                                     f"planned at --dispersion-rate-gpa {args.dispersion_rate_gpa:g}.")
+                z["rate_gpa"] = args.dispersion_rate_gpa
+            if not z["rate_gpa"] or z["rate_gpa"] <= 0:
+                plan_warnings.append(f"A {z['area_acres']:.3f} acre zone ({', '.join(map(str, z['decisions_present']))}) "
+                                     f"has rate 0 and is not flown.")
+                continue
+            kept.append(z)
+        zones = kept
+        if not zones:
+            raise SystemExit("Every spray zone has rate 0 -- nothing to fly.")
+
+    def zone_control(z):
+        rate = z["rate_gpa"]
+        if rate is None:
+            return {}
+        if args.rate_control == "speed":
+            mph = compute_speed_mph(args.nozzle_flow_rate_gpm, rate, args.nozzle_swath_ft)
+            flow = args.nozzle_flow_rate_gpm
+        else:
+            mph = speed_mph
+            flow = rate * mph * args.nozzle_swath_ft / 5940.0
+        return {"rate_gpa": rate, "speed_mph": mph, "flow_gpm": flow,
+                "speed_fps": mph * 5280.0 / 3600.0,
+                "volume_gal_per_ft": (args.nozzle_swath_ft * rate) / 43560.0}
+
+    if graded:
+        seen = {}
+        for z in zones:
+            c = zone_control(z)
+            seen.setdefault(round(c["rate_gpa"], 6), c)
+        for rate, c in sorted(seen.items()):
+            zone_rates.append({"rate_gpa": rate, "speed_mph": round(c["speed_mph"], 2), "flow_gpm": round(c["flow_gpm"], 4)})
+            print(f"  zone rate {rate:g} gal/acre -> {c['speed_mph']:.2f} mph at {c['flow_gpm']:.3f} gpm")
+            if args.min_rate_gpa is not None and rate < args.min_rate_gpa:
+                plan_warnings.append(f"Zone rate {rate:g} gal/acre is below the minimum {args.min_rate_gpa:g} gal/acre.")
+            if args.rate_control == "flow" and args.max_flow_gpm is not None and c["flow_gpm"] > args.max_flow_gpm:
+                plan_warnings.append(f"Zone rate {rate:g} gal/acre needs {c['flow_gpm']:.3f} gpm, above the "
+                                     f"maximum flow {args.max_flow_gpm:g} gpm.")
+            if args.rate_control == "speed" and args.max_speed_mph is not None and c["speed_mph"] > args.max_speed_mph:
+                plan_warnings.append(f"Zone rate {rate:g} gal/acre needs {c['speed_mph']:.2f} mph, above the "
+                                     f"maximum speed {args.max_speed_mph:g} mph (rate will be over-applied).")
+    elif args.min_rate_gpa is not None and args.dispersion_rate_gpa < args.min_rate_gpa:
+        plan_warnings.append(f"Dispersion rate {args.dispersion_rate_gpa:g} gal/acre is below the minimum "
+                             f"{args.min_rate_gpa:g} gal/acre.")
+
+    ordered_zones = order_zones_nearest_neighbor(zones, args.home_lat, args.home_lon)
+    raw_waypoints = assemble_raw_waypoints(ordered_zones, args.nozzle_swath_ft, args.flight_height_ft,
+                                           zone_control if graded else None)
+
     speed_fps = speed_mph * 5280.0 / 3600.0
     transit_speed_mph = args.transit_speed_mph or speed_mph
     transit_speed_fps = transit_speed_mph * 5280.0 / 3600.0
@@ -506,8 +744,21 @@ def main():
     for cycle in cycles:
         mark_spray_transitions(cycle["waypoints"])
 
+    warnings = plan_warnings + warnings
     for w in warnings:
         print(f"WARNING: {w}")
+
+    # Total spray volume: the GeoPackage's own per-cell volumes when present
+    # (equals the total the GeoPackage step printed), else rate x zone area.
+    pv = planned_volume(cells)
+    if pv is not None:
+        total_volume, volume_unit, total_gal = pv
+        volume_source = "gpkg"
+    else:
+        total_gal = sum((z["rate_gpa"] or args.dispersion_rate_gpa) * z["area_acres"] for z in zones)
+        total_volume, volume_unit, volume_source = total_gal, "gal", "rate_x_area"
+    tank_loads = max(1, math.ceil(total_gal / args.tank_capacity_gal - 1e-9)) if args.tank_capacity_gal > 0 else None
+    refills = (tank_loads - 1) if tank_loads else None
 
     meta = {
         "total_spray_zones": len(zones),
@@ -521,6 +772,18 @@ def main():
         "battery_time_min": args.battery_time_min,
         "num_charge_cycles": len(cycles),
         "home": {"lat": args.home_lat, "lon": args.home_lon},
+        "rate_source": ("level_rates" if level_rates else "gpkg") if graded else "uniform",
+        "level_rates": level_rates,
+        "level_rate_unit": args.rate_unit if level_rates else None,
+        "rate_control": args.rate_control if graded else None,
+        "zone_rates": zone_rates,
+        "total_spray_volume": round(total_volume, 4),
+        "volume_unit": volume_unit,
+        "volume_source": volume_source,
+        "total_spray_volume_gal": round(total_gal, 4),
+        "tank_loads": tank_loads,
+        "tank_refills": refills,
+        "warnings": warnings,
     }
 
     json_path = write_flight_plan_json(cycles, args.outdir, meta)
@@ -529,6 +792,11 @@ def main():
     print()
     print(f"Wrote: {json_path}")
     print(f"Wrote: {gpkg_path}")
+    print(f"Total spray volume: {total_volume:.2f} {volume_unit}"
+          + (f" ({total_gal:.2f} gal)" if volume_unit != "gal" else "")
+          + (" -- sum of rate x cell area" if volume_source == "gpkg" else " -- rate x zone area"))
+    if tank_loads:
+        print(f"Tank: {tank_loads} load(s) of {args.tank_capacity_gal:g} gal, {refills} refill(s)")
     print(f"Total charge cycles required: {len(cycles)}")
     for idx, cycle in enumerate(cycles):
         print(f"  Cycle {idx+1}: {cycle['cum_time']/60:.1f} min, {cycle['cum_volume']:.2f} gal, "

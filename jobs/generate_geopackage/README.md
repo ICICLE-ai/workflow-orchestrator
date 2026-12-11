@@ -123,6 +123,42 @@ Extra layers when polygons are present:
 
 Majority voting matters with 70–80 % forward overlap: each patch is seen in 3–5 frames. A plain union of those slightly misregistered views grows every patch by the registration error, and keeps every one-off false detection. In a synthetic end-to-end test, voting raised patch IoU from 0.77 (union) to 0.92.
 
+## Application rates and spray volume
+
+Optional. Without these flags no rate columns are written, and old command lines behave as before.
+
+In Workflow Studio the rates are **not** set here: the GeoPackage step only assigns each cell a spray level, and the Flight Plan step sets the rate per level (`generate_flight_plan.py --level-rates`). These flags are for running this script on its own, when you want the rates and volumes inside the GeoPackage.
+
+| Argument | Values | Default | |
+|---|---|---|---|
+| `--spray-rates` | one number per `--spray-levels` entry | none | needs `--spray-mode custom` |
+| `--rate-mode` | `fraction`, `absolute` | `fraction` | `fraction`: rates are shares of `--label-rate`; `absolute`: rates in `--rate-unit` |
+| `--label-rate` | number | highest rate (`absolute`) | full/blanket rate; also the baseline for the reported saving. In binary mode, the rate for sprayed cells |
+| `--rate-unit` | `gal/acre`, `L/ha` | `gal/acre` | volumes are in gallons or litres |
+
+With `--spray-metric area`, the `--spray-thresholds` are minimum **% cover** (`0.01` = any weed); with `count`, they are detections per cell. The ECPA paper's configuration:
+
+```bash
+--spray-metric area --spray-mode custom \
+--spray-levels Low Medium High --spray-thresholds 0.01 25 50 \
+--spray-rates 1 3 5 --rate-mode absolute --rate-unit gal/acre --label-rate 5 \
+--patch-merge vote --vote-threshold 0.5
+```
+
+The script refuses these settings:
+- `--spray-rates` without `--spray-mode custom`;
+- a number of rates that differs from the number of levels;
+- `--rate-mode absolute` without rates;
+- thresholds that don't increase, when rates are given. Without rates this is only a warning, as before.
+
+Outputs:
+- `spray_zones` gains `rate_fraction`, `rate`, `volume` and `rate_unit`;
+- `spray_area` gains `rate`, `volume` and `rate_unit`;
+- a non-spatial `spray_legend` table holds one row per decision (No first): `threshold_min`/`threshold_max`, `metric`, `rate`, `rate_unit`, `cell_count`, `area_m2`, `volume`. The map viewer builds its legend from it;
+- the log prints the total volume per level and overall, and the saving against blanket spraying at `--label-rate` over every grid cell.
+
+With `--rate-mode fraction` and no `--label-rate`, only `rate_fraction` is written.
+
 ## Where each value comes from
 
 For every field, the first source in `--metadata-priority` that has a value wins (with `--geolocation footprint`, XMP is not in the default order); then CLI fallbacks; then a labelled assumption. Every choice is written to `geolocation_report.csv` (`<field>_source` columns), and nothing missing is silently turned into zero.
@@ -212,7 +248,7 @@ Spray-grid cells sit on a fixed lattice in the local UTM zone: cell edges are in
 ## Tests
 
 ```bash
-python tests/test_generate_geopackage.py   # 26 checks; the DEM case is skipped without rasterio
+python tests/test_generate_geopackage.py   # 39 checks (13 on rates); the DEM case is skipped without rasterio
 python tests/test_grid_alignment.py        # 9 checks: fixed-lattice grid, run-only extent, compare_maps layers
 ```
 
