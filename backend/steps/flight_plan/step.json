@@ -2,7 +2,7 @@
   "step_type_key": "flight_plan",
   "resources": { "gpu": false },
   "display_name": "🚁 Flight Plan Generator",
-  "description": "Generates an autonomous spray-drone flight plan (waypoints + timing) from a farm GeoPackage, accounting for nozzle swath, tank capacity, dispersion rate, and battery limits, via the generate-flight-plan Tapis app. Produces an updated GeoPackage (flight paths) and a flight_plan.json (waypoints/timing).",
+  "description": "Generates an autonomous spray-drone flight plan (waypoints + timing) from a farm GeoPackage, spraying each spray level (from the GeoPackage step) at the rate set here and reporting the total spray volume and tank refills, accounting for nozzle swath, tank capacity, dispersion rate, and battery limits, via the generate-flight-plan Tapis app. Produces an updated GeoPackage (flight paths) and a flight_plan.json (waypoints/timing).",
   "category": "Post-processing",
   "icon": "route",
   "tapis_app_id": "generate-flight-plan",
@@ -36,8 +36,37 @@
     },
     "dispersion_rate_gpa": {
       "type": "float",
-      "description": "Target application rate, in gallons of spray per acre. A higher rate means slower flight (or more tank refills) to deliver enough product per unit area.",
+      "description": "Target application rate, in gallons of spray per acre. A higher rate means slower flight (or more tank refills) to deliver enough product per unit area. Used for every zone when level_rates is blank (and the GeoPackage carries no rates), and for any sprayed level level_rates leaves out.",
       "default": 1.5
+    },
+    "level_rates": {
+      "type": "string",
+      "description": "Rate per spray level, as LEVEL=RATE pairs matching the GeoPackage step's spray levels, e.g. 'Low=1 Medium=3 High=5' (binary mode: 'Yes=2'). A level set to 0 is not flown. Blank: the dispersion rate everywhere, as before.",
+      "default": ""
+    },
+    "rate_unit": {
+      "type": "select",
+      "options": ["gal/acre", "L/ha"],
+      "description": "Unit of level_rates. The total spray volume is reported in gal or L to match.",
+      "default": "gal/acre"
+    },
+    "rate_control": {
+      "type": "select",
+      "options": ["speed", "flow"],
+      "description": "Per-level rates: speed = fixed nozzle flow, ground speed set per zone; flow = one ground speed (from dispersion_rate_gpa), flow set per zone.",
+      "default": "speed"
+    },
+    "min_rate_gpa": {
+      "type": "float",
+      "description": "Optional: warn when a zone's rate is below this minimum volume (drone or product label), in gal/acre."
+    },
+    "max_flow_gpm": {
+      "type": "float",
+      "description": "Optional, rate_control=flow: warn when a zone needs more flow than the drone can deliver, in gal/min."
+    },
+    "max_speed_mph": {
+      "type": "float",
+      "description": "Optional, rate_control=speed: warn when a zone needs a faster ground speed than this, in mph."
     },
     "battery_time_min": {
       "type": "float",
@@ -51,13 +80,11 @@
     },
     "home_lat": {
       "type": "float",
-      "description": "Latitude of the home/launch point the drone departs from and returns to.",
-      "default": 0.0
+      "description": "Latitude of the home/launch point the drone departs from and returns to. Blank (or 0, 0): the field centre."
     },
     "home_lon": {
       "type": "float",
-      "description": "Longitude of the home/launch point the drone departs from and returns to.",
-      "default": 0.0
+      "description": "Longitude of the home/launch point the drone departs from and returns to. Blank (or 0, 0): the field centre."
     }
   },
   "tapis_job": {
@@ -96,10 +123,14 @@
         { "name": "battery time value", "arg": "${battery_time_min}" },
         { "name": "battery reserve", "arg": "--battery-reserve-pct" },
         { "name": "battery reserve value", "arg": "${battery_reserve_pct}" },
-        { "name": "home lat", "arg": "--home-lat" },
-        { "name": "home lat value", "arg": "${home_lat}" },
-        { "name": "home lon", "arg": "--home-lon" },
-        { "name": "home lon value", "arg": "${home_lon}" }
+        { "name": "home lat", "arg": "--home-lat ${home_lat}", "if": "home_lat" },
+        { "name": "home lon", "arg": "--home-lon ${home_lon}", "if": "home_lon" },
+        { "name": "level rates", "arg": "--level-rates ${level_rates}", "if": "level_rates" },
+        { "name": "rate unit", "arg": "--rate-unit L/ha", "if": "rate_unit=L/ha" },
+        { "name": "rate control", "arg": "--rate-control flow", "if": "rate_control=flow" },
+        { "name": "min rate", "arg": "--min-rate-gpa ${min_rate_gpa}", "if": "min_rate_gpa" },
+        { "name": "max flow", "arg": "--max-flow-gpm ${max_flow_gpm}", "if": "max_flow_gpm" },
+        { "name": "max speed", "arg": "--max-speed-mph ${max_speed_mph}", "if": "max_speed_mph" }
       ],
       "schedulerOptions": [
         { "name": "slurm account", "arg": "-A ${slurm_account}" },

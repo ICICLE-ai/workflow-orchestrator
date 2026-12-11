@@ -5,6 +5,7 @@ import { notifications } from "@mantine/notifications";
 import { apiFetch } from "../lib/api";
 import { TAPIS_SYSTEMS, preferredQueue } from "../lib/tapis";
 import { type RunDefaults, setRunDefaultsCache } from "../lib/runDefaults";
+import TapisPathField from "./TapisPathField";
 
 function useQueueNames(system: string) {
   const [names, setNames] = useState<string[]>([]);
@@ -111,19 +112,27 @@ export default function RunDefaultsMenu() {
               comboboxProps={{ withinPortal: true }}
             />
           </SimpleGrid>
-          <TextInput
+          <TapisPathField
             label="Work dir"
             description="Base dir on the system: jobs run under it and outputs archive to …/wf_runs."
             placeholder="System default"
-            value={values.work_dir || ""}
-            onChange={(e) => set({ work_dir: e.currentTarget.value })}
+            system={values.exec_system || ""}
+            showSystemSelect={false}
+            selectType="dir"
+            path={values.work_dir || ""}
+            browseDisabledReason={values.exec_system ? undefined : "Choose a system first."}
+            onPathChange={(p) => set({ work_dir: p })}
           />
-          <TextInput
+          <TapisPathField
             label="Containers dir"
             description="Folder on the system holding step container images (trainer.sif, inf.sif, …), mounted instead of copied."
             placeholder="e.g. /fs/ess/PAS2699/containers"
-            value={values.containers_dir || ""}
-            onChange={(e) => set({ containers_dir: e.currentTarget.value })}
+            system={values.exec_system || ""}
+            showSystemSelect={false}
+            selectType="dir"
+            path={values.containers_dir || ""}
+            browseDisabledReason={values.exec_system ? undefined : "Choose a system first."}
+            onPathChange={(p) => set({ containers_dir: p })}
           />
           <Group justify="flex-end" mt="xs">
             <Button variant="default" onClick={() => setOpened(false)}>Cancel</Button>

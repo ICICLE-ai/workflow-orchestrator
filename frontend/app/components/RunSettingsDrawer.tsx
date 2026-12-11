@@ -37,6 +37,7 @@ import { TAPIS_SYSTEMS, preferredQueue } from "../lib/tapis";
 import { apiFetch } from "../lib/api";
 import SingleJobPanel, { type ExecutionMode, type SingleJobPlan } from "./SingleJobPanel";
 import WebhookTriggerPanel from "./WebhookTriggerPanel";
+import TapisPathField from "./TapisPathField";
 
 export interface RunOptions {
   execution_mode: ExecutionMode;
@@ -287,6 +288,9 @@ export default function RunSettingsDrawer({
   const set = (patch: Partial<RunOptions>) => setRunOptions((prev) => ({ ...prev, ...patch }));
   const hasGpuSteps = jobSteps.gpu.length > 0;
   const totalSteps = jobSteps.cpu.length + jobSteps.gpu.length;
+  // Container images are looked up on each step's exec system; browse the one most steps use.
+  const containersSystem = jobSteps.cpu.length === 0 && hasGpuSteps ? runOptions.gpu_exec_system : runOptions.exec_system;
+  const splitTargets = jobSteps.cpu.length > 0 && hasGpuSteps && runOptions.gpu_exec_system !== runOptions.exec_system;
 
   // --- Pre-launch verification (live counterpart of the local "Check
   // workflow"). A result belongs to the exact settings + version it checked;
@@ -518,12 +522,15 @@ export default function RunSettingsDrawer({
             </Accordion.Control>
             <Accordion.Panel>
               <Stack gap="sm">
-                <TextInput
+                <TapisPathField
                   size="xs"
                   label="Work dir"
                   description="Base dir on the archive system: steps running there execute under it, and outputs archive to …/wf_runs. Reset to the default when the archive system, charge account or user changes."
-                  value={runOptions.work_dir}
-                  onChange={(e) => set({ work_dir: e.currentTarget.value })}
+                  system={runOptions.archive_system}
+                  showSystemSelect={false}
+                  selectType="dir"
+                  path={runOptions.work_dir}
+                  onPathChange={(p) => set({ work_dir: p })}
                 />
                 <Select
                   size="xs"
@@ -535,21 +542,28 @@ export default function RunSettingsDrawer({
                   onChange={(v) => v && set({ archive_system: v })}
                   comboboxProps={{ withinPortal: true }}
                 />
-                <TextInput
+                <TapisPathField
                   size="xs"
                   label="Archive dir (optional)"
-                  description="Each step still archives under …/{run_id}/{step_type_key}/{node_id}."
+                  description={`Folder on ${runOptions.archive_system}. Each step still archives under …/{run_id}/{step_type_key}/{node_id}.`}
                   placeholder={runOptions.work_dir ? `${runOptions.work_dir.replace(/\/$/, "")}/wf_runs` : "wf_runs"}
-                  value={runOptions.archive_dir}
-                  onChange={(e) => set({ archive_dir: e.currentTarget.value })}
+                  system={runOptions.archive_system}
+                  showSystemSelect={false}
+                  selectType="dir"
+                  path={runOptions.archive_dir}
+                  onPathChange={(p) => set({ archive_dir: p })}
                 />
-                <TextInput
+                <TapisPathField
                   size="xs"
                   label="Containers dir (optional)"
-                  description="Folder on the exec system holding step container images (trainer.sif, inf.sif, …). A step that ships its container as an input binds the copy found here instead of downloading it every run."
+                  description={`Folder on the exec system (${containersSystem || "not chosen yet"}) holding step container images (trainer.sif, inf.sif, …). A step that ships its container as an input binds the copy found here instead of downloading it every run.${
+                    splitTargets ? ` Browsing ${containersSystem}; GPU steps look for the same path on ${runOptions.gpu_exec_system}.` : ""}`}
                   placeholder="e.g. /fs/ess/PAS2699/containers"
-                  value={runOptions.containers_dir}
-                  onChange={(e) => set({ containers_dir: e.currentTarget.value })}
+                  system={containersSystem}
+                  showSystemSelect={false}
+                  selectType="dir"
+                  path={runOptions.containers_dir}
+                  onPathChange={(p) => set({ containers_dir: p })}
                 />
               </Stack>
             </Accordion.Panel>

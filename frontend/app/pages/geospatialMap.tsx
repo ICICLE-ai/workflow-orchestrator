@@ -130,6 +130,10 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
   const [layerLoading, setLayerLoading] = useState<Record<string, boolean>>({});
   const [skippedLayers, setSkippedLayers] = useState<string[]>([]);
   const [runConfig, setRunConfig] = useState<RunGeoConfig | null>(null);
+  // Spray legend + grid CRS/cell size written into the GeoPackage itself
+  // (the 'spray_legend' table, see backend/geospatial.py _read_legend). Empty
+  // for older GeoPackages, which fall back to runConfig.
+  const [gpkgLegend, setGpkgLegend] = useState<GpkgLegend | null>(null);
   const [missingCount, setMissingCount] = useState(0);
   const [visible, setVisible] = useState<Record<string, boolean>>({});
   const [sidebarLayer, setSidebarLayer] = useState<string>("");
@@ -204,6 +208,7 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
     setLoading(true);
     setLoadError(null);
     setRunConfig(null);
+    setGpkgLegend(null);
     (async () => {
       try {
         const labelsRes = await apiFetch(`${apiBase}/labels${previewQs}`);
@@ -227,8 +232,9 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
         // the wrong one's config; that only affects the legend's colors/labels,
         // never which data actually renders, so it's left as a soft best-effort.
         const initial = present.filter((l) => !HIDDEN_BY_DEFAULT.includes(l));
-        const [cfgRes, missingRes, ...geojsonResults] = await Promise.all([
+        const [cfgRes, legendRes, missingRes, ...geojsonResults] = await Promise.all([
           runId ? apiFetch(`/api/pipeline-runs/${runId}/geospatial/config`) : Promise.resolve(null),
+          apiFetch(`${apiBase}/legend${previewQs}`).catch(() => null),
           apiFetch(`${apiBase}/missing${previewQs}`),
           ...initial.map((label) => apiFetch(`${apiBase}/geojson/${encodeURIComponent(label)}${previewQs}`)),
         ]);
@@ -236,6 +242,7 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
         if (cancelled) return;
 
         if (cfgRes && cfgRes.ok) setRunConfig(await cfgRes.json());
+        if (legendRes && legendRes.ok) setGpkgLegend(await legendRes.json().catch(() => null));
         if (missingRes.ok) {
           const m = await missingRes.json();
           setMissingCount(Array.isArray(m.missing) ? m.missing.length : 0);
@@ -275,8 +282,22 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
   );
   const sprayMode = runConfig?.sprayMode || "binary";
   const sprayMetric = runConfig?.sprayMetric || "count";
+  // Legend entries, lowest level first: from the GeoPackage when it has a
+  // spray_legend table, else from the run's settings (older GeoPackages).
+  const sprayEntries = useMemo(
+    () => buildSprayEntries(gpkgLegend?.rows || [], sprayMode, sprayMetric, levels, thresholds),
+    [gpkgLegend, sprayMode, sprayMetric, levels, thresholds]
+  );
+  const gridInfo = gpkgLegend?.grid || null;
+  // GeoJSON styles apply at mount; re-mount the spray layers when the legend (and so the colours) changes.
+  const sprayKey = sprayEntries.map((e) => `${e.decision}=${e.color}`).join("|");
 
   const mapRef = useRef<any>(null);
+  const [mapReady, setMapReady] = useState(false);
+  const setMap = useCallback((m: any) => {
+    mapRef.current = m;
+    setMapReady(!!m);
+  }, []);
   const layerRefs = useRef<Record<string, any>>({});
   const fittedRef = useRef(false);
 
@@ -308,6 +329,15 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
     fittedRef.current = true;
     mapRef.current.fitBounds([[b[1], b[0]], [b[3], b[2]]], { padding: [20, 20], maxZoom: 19 });
   }, [libs, layerData, missionFeatures]);
+
+  // Scale bar (metric + imperial), so an exported/screenshotted map carries one.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!libs || !map || !mapReady) return;
+    const ctl = libs.L.control.scale({ position: "bottomright", metric: true, imperial: true, maxWidth: 160 });
+    ctl.addTo(map);
+    return () => { ctl.remove(); };
+  }, [libs, mapReady]);
 
   const onEachFeature = useCallback((feature: any, layer: any, layerKey: string, idx: number) => {
     const id = `${layerKey}-${idx}`;
@@ -392,7 +422,12 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
               <Checkbox
                 key={l}
                 size="xs"
-                label={layerLoading[l] ? `${layerLabel(l)} (loading…)` : layerLabel(l)}
+                label={
+                  <Group gap={4} wrap="nowrap">
+                    <LayerSwatch layer={l} entries={sprayEntries} />
+                    <span>{layerLoading[l] ? `${layerLabel(l)} (loading…)` : layerLabel(l)}</span>
+                  </Group>
+                }
                 checked={!!visible[l]}
                 onChange={(e) => {
                   // Read .checked synchronously — the native ChangeEvent's
@@ -463,9 +498,7 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
         </Group>
       </Paper>
 
-      {sprayMode && layerData.spray_zones && (
-        <SprayLegend sprayMode={sprayMode} sprayMetric={sprayMetric} levels={levels} thresholds={thresholds} />
-      )}
+      {layerData.spray_zones && <SprayLegend entries={sprayEntries} />}
 
       {missionFileOptions.length > 0 && (
         <Group gap="sm" px="sm" py={4} style={{ borderBottom: "1px solid #e2e8f0" }}>
@@ -483,9 +516,9 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
       )}
 
       <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
-        <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ flex: 1, minWidth: 0, position: "relative" }}>
           {/* preferCanvas: thousands of points/polygons as one canvas, not one SVG element each */}
-          <MapContainer ref={mapRef} center={[0, 0]} zoom={2} preferCanvas style={{ height: "100%", width: "100%" }}>
+          <MapContainer ref={setMap} center={[0, 0]} zoom={2} preferCanvas style={{ height: "100%", width: "100%" }}>
             <TileLayer url={OSM_TILE_URL} attribution={OSM_ATTRIBUTION} maxZoom={19} />
             {presentLayers.map((l) => {
               const fc = layerData[l];
@@ -499,9 +532,9 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
               if (l === "spray_zones") {
                 return (
                   <GeoJSON
-                    key={l}
+                    key={`${l}:${sprayKey}`}
                     data={fc}
-                    style={(f: any) => ({ color: "#475569", weight: 1, fillOpacity: 0.55, fillColor: sprayZoneColor(f?.properties || {}, levels, sprayMode) })}
+                    style={(f: any) => ({ color: "#475569", weight: 0.5, fillOpacity: 0.75, fillColor: sprayZoneColor(f?.properties || {}, sprayEntries) })}
                     onEachFeature={onEach}
                   />
                 );
@@ -509,9 +542,9 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
               if (l === "spray_area") {
                 return (
                   <GeoJSON
-                    key={l}
+                    key={`${l}:${sprayKey}`}
                     data={fc}
-                    style={(f: any) => ({ color: "#7f1d1d", weight: 1.5, fillOpacity: 0.35, fillColor: sprayZoneColor(f?.properties || {}, levels, sprayMode) })}
+                    style={(f: any) => ({ color: "#3f1d1f", weight: 1.5, fillOpacity: 0.35, fillColor: sprayZoneColor(f?.properties || {}, sprayEntries) })}
                     onEachFeature={onEach}
                   />
                 );
@@ -547,6 +580,14 @@ export default function GeospatialMapPanel({ step, connectedInputs, runId }: Ste
               <MissionLayer fc={missionFeatures} GeoJSON={GeoJSON} Marker={Marker} L={libs.L} />
             )}
           </MapContainer>
+          <NorthArrow />
+          <MapLegend
+            entries={layerData.spray_zones && visible.spray_zones ? sprayEntries : []}
+            layers={presentLayers.filter((l) => visible[l] && layerData[l] && l !== "spray_zones")}
+            sprayEntries={sprayEntries}
+            mission={missionVisible && !!missionFeatures}
+            grid={gridInfo}
+          />
         </div>
 
         <div style={{ width: 320, borderLeft: "1px solid #e2e8f0", display: "flex", flexDirection: "column" }}>
@@ -611,6 +652,25 @@ interface Libs {
   GeoJSON: ComponentType<GeoJSONProps & { ref?: any }>;
   Marker: ComponentType<MarkerProps & { ref?: any }>;
   L: typeof LeafletNS;
+}
+
+interface LegendRow {
+  level_index: number;
+  spray_decision: string;
+  threshold_min: number | null;
+  metric: string;
+  metric_unit: string;
+  rate: number | null;
+  rate_unit: string | null;
+}
+interface GpkgLegend {
+  rows: LegendRow[];
+  grid: { epsg: number | null; cell_m: string | null } | null;
+}
+interface SprayEntry {
+  decision: string;   // the spray_decision value this entry colours
+  label: string;
+  color: string;
 }
 
 interface RunGeoConfig {
@@ -712,11 +772,100 @@ const FARM_BOUNDARY_STYLE = { color: "#334155", weight: 2, fill: false, dashArra
 // Fixed styles for the v2 layers that don't depend on feature attributes.
 const STATIC_LAYER_STYLES: Record<string, Record<string, unknown>> = {
   image_footprints: { color: "#64748b", weight: 1, fill: false, opacity: 0.6 },
-  no_spray_area: { color: "#15803d", weight: 1, fillColor: "#22c55e", fillOpacity: 0.15 },
+  no_spray_area: { color: "#94a3b8", weight: 1, fillColor: "#F0F4FA", fillOpacity: 0.6 },
   weed_patches: { color: "#581c87", weight: 1, fillColor: "#7e22ce", fillOpacity: 0.5 },
   detection_polygons: { color: "#ea580c", weight: 1, fillColor: "#fb923c", fillOpacity: 0.2 },
 };
 const DETECTION_MARKER_STYLE = { radius: 5, color: "#dc2626", fillColor: "#f87171", fillOpacity: 0.85, weight: 1 };
+
+// Legend swatch for each layer: what it looks like on the map.
+function layerSwatchStyle(layer: string, sprayEntries: SprayEntry[]): React.CSSProperties {
+  if (layer === "farm_boundary") return { border: "2px dashed #334155", background: "transparent" };
+  if (layer === "detections") return { borderRadius: "50%", background: DETECTION_MARKER_STYLE.fillColor, border: `1px solid ${DETECTION_MARKER_STYLE.color}` };
+  if (layer === "spray_zones" || layer === "spray_area") {
+    const top = sprayEntries[sprayEntries.length - 1]?.color ?? ZONE_COLORS.high;
+    return { background: top, border: "1px solid #3f1d1f" };
+  }
+  const st = STATIC_LAYER_STYLES[layer] as any;
+  if (st) {
+    return {
+      background: st.fill === false ? "transparent" : st.fillColor,
+      opacity: st.fill === false ? 1 : Math.min(1, (st.fillOpacity ?? 0.3) + 0.4),
+      border: `1px solid ${st.color}`,
+    };
+  }
+  const c = genericLayerColor(layer);
+  return { background: c, opacity: 0.6, border: `1px solid ${c}` };
+}
+
+function LayerSwatch({ layer, entries }: { layer: string; entries: SprayEntry[] }) {
+  return <div style={{ width: 10, height: 10, borderRadius: 2, flex: "0 0 auto", ...layerSwatchStyle(layer, entries) }} />;
+}
+
+// North arrow (the map is always north-up in Web Mercator).
+function NorthArrow() {
+  return (
+    <div style={{ position: "absolute", top: 10, right: 10, zIndex: 1000, pointerEvents: "none",
+      background: "rgba(255,255,255,0.85)", borderRadius: 6, padding: "4px 6px", textAlign: "center",
+      boxShadow: "0 1px 3px rgba(0,0,0,0.3)" }}>
+      <svg width="18" height="26" viewBox="0 0 18 26" aria-label="North">
+        <polygon points="9,1 16,22 9,17 2,22" fill="#1f2937" />
+        <polygon points="9,1 9,17 2,22" fill="#9ca3af" />
+      </svg>
+      <div style={{ fontSize: 11, fontWeight: 700, lineHeight: "11px", color: "#1f2937" }}>N</div>
+    </div>
+  );
+}
+
+// On-map legend (spray zones, every other visible layer, grid CRS and cell
+// size), drawn inside the map so a screenshot or exported figure carries it.
+function MapLegend({ entries, layers, sprayEntries, mission, grid }: {
+  entries: SprayEntry[]; layers: string[]; sprayEntries: SprayEntry[]; mission: boolean;
+  grid: GpkgLegend["grid"];
+}) {
+  if (entries.length === 0 && layers.length === 0 && !mission && !grid) return null;
+  const cell = grid?.cell_m ? formatCell(grid.cell_m) : null;
+  return (
+    <div style={{ position: "absolute", left: 10, bottom: 22, zIndex: 1000, maxWidth: 280,
+      background: "rgba(255,255,255,0.92)", borderRadius: 6, padding: "6px 8px", fontSize: 11,
+      lineHeight: "15px", boxShadow: "0 1px 3px rgba(0,0,0,0.3)", color: "#1f2937" }}>
+      {entries.length > 0 && <div style={{ fontWeight: 700, marginBottom: 2 }}>Spray zones</div>}
+      {[...entries].reverse().map((e) => (
+        <div key={e.decision} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ width: 12, height: 12, background: e.color, border: "1px solid #64748b", flex: "0 0 auto" }} />
+          <span>{e.label}</span>
+        </div>
+      ))}
+      {layers.length > 0 && <div style={{ fontWeight: 700, margin: entries.length ? "4px 0 2px" : "0 0 2px" }}>Layers</div>}
+      {layers.map((l) => (
+        <div key={l} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ width: 12, height: 12, flex: "0 0 auto", ...layerSwatchStyle(l, sprayEntries) }} />
+          <span>{layerLabel(l)}</span>
+        </div>
+      ))}
+      {mission && (
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ width: 12, height: 3, background: MISSION_PATH_STYLE.color, flex: "0 0 auto" }} />
+          <span>Mission path</span>
+        </div>
+      )}
+      {grid && (cell || grid.epsg) && (
+        <div style={{ marginTop: 4, color: "#475569" }}>
+          Grid{cell ? `: ${cell} cells` : ""}{grid.epsg ? `, EPSG:${grid.epsg}` : ""}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// "6.0960x6.0960" (metres) -> "6.10 × 6.10 m (20 × 20 ft)"
+function formatCell(cellM: string): string {
+  const parts = String(cellM).split("x").map(Number);
+  if (parts.length !== 2 || parts.some((n) => !Number.isFinite(n))) return String(cellM);
+  const [w, h] = parts;
+  const ft = (m: number) => Math.round((m / 0.3048) * 10) / 10;
+  return `${w.toFixed(2)} × ${h.toFixed(2)} m (${ft(w)} × ${ft(h)} ft)`;
+}
 
 // --- mission overlay (path + direction arrows + start/end icons) ---------
 //
@@ -807,7 +956,10 @@ function downloadUrl(apiBase: string, previewQs: string, endpoint: string, label
 // but its raw attributes are still visible in the popup.
 const DECISION_KEYS = ["spray_decision", "decision", "spray", "band", "level", "zone_level", "class"];
 const NO_DECISION_COLOR = "#94a3b8"; // slate — unknown/no data
-const SPRAY_RAMP = ["#16a34a", "#eab308", "#f97316", "#dc2626"]; // green -> red
+// Zone colours that stay distinct in grayscale (as in the ECPA figure):
+// mustard -> orange -> dark maroon for increasing spray levels, near-white for no spray.
+const ZONE_COLORS = { none: "#F0F4FA", low: "#D6C362", medium: "#C47654", high: "#793639" };
+const ZONE_STOPS = [ZONE_COLORS.low, ZONE_COLORS.medium, ZONE_COLORS.high];
 
 function findDecisionValue(props: Record<string, any>): string | null {
   for (const key of DECISION_KEYS) {
@@ -819,42 +971,86 @@ function findDecisionValue(props: Record<string, any>): string | null {
   return null;
 }
 
-function sprayZoneColor(props: Record<string, any>, levels: string[], sprayMode: string): string {
-  const raw = findDecisionValue(props);
-  if (raw == null) return NO_DECISION_COLOR;
-  if (sprayMode !== "custom" || levels.length === 0) {
-    const truthy = ["1", "true", "spray", "yes"].includes(raw.toLowerCase());
-    return truthy ? SPRAY_RAMP[SPRAY_RAMP.length - 1] : SPRAY_RAMP[0];
-  }
-  const idx = levels.findIndex((l) => l.toLowerCase() === raw.toLowerCase());
-  if (idx === -1) return NO_DECISION_COLOR;
-  const pos = levels.length > 1 ? idx / (levels.length - 1) : 0;
-  return SPRAY_RAMP[Math.round(pos * (SPRAY_RAMP.length - 1))];
+function hexToRgb(h: string): number[] {
+  const n = parseInt(h.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function mix(a: string, b: string, t: number): string {
+  const [x, y] = [hexToRgb(a), hexToRgb(b)];
+  return "#" + x.map((v, i) => Math.round(v + (y[i] - v) * t).toString(16).padStart(2, "0")).join("");
 }
 
-function SprayLegend({ sprayMode, sprayMetric, levels, thresholds }: {
-  sprayMode: string; sprayMetric: string; levels: string[]; thresholds: string[];
-}) {
-  // A band applies from its threshold up (spray_decision_custom: count >= t);
-  // with spray_metric=area the thresholds are weed percentages.
-  const unit = sprayMetric === "area" ? "% weed" : "";
-  const entries: { label: string; color: string }[] =
-    sprayMode === "custom" && levels.length > 0
-      ? levels.map((label, i) => ({
-          label: thresholds[i] ? `${label} (≥${thresholds[i]}${unit})` : label,
-          color: SPRAY_RAMP[Math.round((levels.length > 1 ? i / (levels.length - 1) : 0) * (SPRAY_RAMP.length - 1))],
-        }))
-      : [
-          { label: "No spray", color: SPRAY_RAMP[0] },
-          { label: "Spray", color: SPRAY_RAMP[SPRAY_RAMP.length - 1] },
-        ];
+// Colour of spray level i of n (0 = lowest). One level is the darkest; two are
+// orange and maroon; three are the three stops; more interpolate along them.
+function levelColor(i: number, n: number): string {
+  if (n <= 1) return ZONE_COLORS.high;
+  if (n === 2) return i === 0 ? ZONE_COLORS.medium : ZONE_COLORS.high;
+  const pos = (i / (n - 1)) * (ZONE_STOPS.length - 1);
+  const k = Math.min(ZONE_STOPS.length - 2, Math.floor(pos));
+  return mix(ZONE_STOPS[k], ZONE_STOPS[k + 1], pos - k);
+}
 
+const NO_SPRAY_VALUES = ["no", "false", "0", "none", "no_spray"];
+const SPRAY_VALUES = ["yes", "true", "1", "spray"];
+
+function fmtNum(x: number | string | null | undefined): string {
+  const n = Number(x);
+  return Number.isFinite(n) ? String(Math.round(n * 1000) / 1000) : String(x ?? "");
+}
+
+// Legend entries, lowest first ("No spray" first): from the GeoPackage's
+// spray_legend rows when present, else from the run's settings.
+function buildSprayEntries(
+  rows: LegendRow[], sprayMode: string, sprayMetric: string, levels: string[], thresholds: string[],
+): SprayEntry[] {
+  if (rows.length > 0) {
+    const levelRows = rows.filter((r) => r.spray_decision !== "No");
+    return rows.map((r) => {
+      if (r.spray_decision === "No") return { decision: "No", label: "No spray", color: ZONE_COLORS.none };
+      const i = levelRows.indexOf(r);
+      const name = r.spray_decision === "Yes" ? "Spray" : r.spray_decision;
+      const unit = r.metric === "area" ? " % cover" : r.metric_unit === "detections" ? " detections" : "";
+      const parts = [r.threshold_min != null ? `≥ ${fmtNum(r.threshold_min)}${unit}` : ""];
+      if (r.rate != null && r.rate_unit) parts.push(`${fmtNum(r.rate)} ${r.rate_unit}`);
+      const detail = parts.filter(Boolean).join(", ");
+      return { decision: r.spray_decision, label: detail ? `${name}: ${detail}` : name, color: levelColor(i, levelRows.length) };
+    });
+  }
+  const unit = sprayMetric === "area" ? " % cover" : " detections";
+  if (sprayMode === "custom" && levels.length > 0) {
+    return [
+      { decision: "No", label: "No spray", color: ZONE_COLORS.none },
+      ...levels.map((name, i) => ({
+        decision: name,
+        label: thresholds[i] ? `${name}: ≥ ${thresholds[i]}${unit}` : name,
+        color: levelColor(i, levels.length),
+      })),
+    ];
+  }
+  return [
+    { decision: "No", label: "No spray", color: ZONE_COLORS.none },
+    { decision: "Yes", label: "Spray", color: ZONE_COLORS.high },
+  ];
+}
+
+function sprayZoneColor(props: Record<string, any>, entries: SprayEntry[]): string {
+  const raw = findDecisionValue(props);
+  if (raw == null) return NO_DECISION_COLOR;
+  const lower = raw.toLowerCase();
+  const hit = entries.find((e) => e.decision.toLowerCase() === lower);
+  if (hit) return hit.color;
+  if (NO_SPRAY_VALUES.includes(lower)) return ZONE_COLORS.none;
+  if (SPRAY_VALUES.includes(lower)) return ZONE_COLORS.high;
+  return NO_DECISION_COLOR;
+}
+
+function SprayLegend({ entries }: { entries: SprayEntry[] }) {
   return (
     <Group gap="md" px="sm" py={4} style={{ borderBottom: "1px solid #e2e8f0" }}>
       <Text size="xs" c="dimmed">Spray zones:</Text>
       {entries.map((e) => (
-        <Group key={e.label} gap={4} wrap="nowrap">
-          <div style={{ width: 10, height: 10, borderRadius: 2, background: e.color }} />
+        <Group key={e.decision} gap={4} wrap="nowrap">
+          <div style={{ width: 10, height: 10, borderRadius: 2, background: e.color, border: "1px solid #94a3b8" }} />
           <Text size="xs">{e.label}</Text>
         </Group>
       ))}

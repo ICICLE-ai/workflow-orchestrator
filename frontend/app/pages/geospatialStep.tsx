@@ -78,12 +78,13 @@ export default function GeospatialStepPanel(props: StepPanelProps) {
   const levels = splitList(v("spray_levels"));
   const thresholds = splitList(v("spray_thresholds"));
   const bands = levels.length ? levels.map((name, i) => ({ name, threshold: thresholds[i] ?? "" })) : [];
-  const setBands = (next: { name: string; threshold: string }[]) =>
+  const setBands = (next: Band[]) =>
     set({
       // Level names are space-separated on the command line, so no spaces inside one.
       spray_levels: next.map((b) => b.name.replace(/\s+/g, "_")).join(" "),
       spray_thresholds: next.map((b) => b.threshold).join(" "),
     });
+  const problems = sprayProblems({ banded, bands });
 
   const extraKeys = Object.keys(schema).filter((k) => !HANDLED.has(k));
 
@@ -335,8 +336,20 @@ export default function GeospatialStepPanel(props: StepPanelProps) {
             <Text size="xs" c="dimmed">
               List levels from lowest to highest. A cell gets the highest level it reaches; below the first, it isn't sprayed.
             </Text>
+            <Text size="xs" c="dimmed">
+              How much to spray at each level is set in the Flight Plan step, which lists these levels by name.
+            </Text>
           </Stack>
         )}
+
+        {sprayByArea && (
+          <Text size="xs" c="orange" mt="sm">
+            Weed area needs outlines (segmentation polygons) in the results. With boxes only the job stops — use “Count detections”.
+          </Text>
+        )}
+        {problems.map((p) => (
+          <Text key={p} size="xs" c="red" mt={4}>{p}</Text>
+        ))}
       </Section>
 
       {/* Advanced -------------------------------------------------------- */}
@@ -553,6 +566,22 @@ function Summary({ v, v1Mode, boundaryChoice }: { v: (k: string) => any; v1Mode:
       )}
     </Alert>
   );
+}
+
+interface Band {
+  name: string;
+  threshold: string;
+}
+
+// The combinations the script refuses (generate_geopackage.py parse_args), shown
+// while editing. The same rules run again before launch (backend/engine/config_checks.py).
+function sprayProblems({ banded, bands }: { banded: boolean; bands: Band[] }): string[] {
+  const out: string[] = [];
+  const th = bands.map((b) => Number(b.threshold));
+  if (banded && bands.length > 1 && th.every(Number.isFinite) && th.some((t, i) => i > 0 && t <= th[i - 1])) {
+    out.push("Starting values should increase from the first level to the last.");
+  }
+  return out;
 }
 
 function splitList(value: unknown): string[] {

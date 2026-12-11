@@ -30,10 +30,10 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 from sqlalchemy.orm import Session
 
-from engine import inline_steps, tapis_auth
+from engine import config_checks, inline_steps, tapis_auth
 from engine.tapis import split_tapis_uri, use_real_tapis
 from engine.transactions import resolve_archive_base, resolve_node_exec_target
-from models import StepTypeRegistry, WfNode, WorkflowTemplate
+from models import StepTypeRegistry, WfEdge, WfNode, WorkflowTemplate
 
 TIMEOUT = 20
 
@@ -139,16 +139,53 @@ def _source_locations(db: Session, template: WorkflowTemplate, category: str = "
     return out
 
 
+def _settings_checks(db: Session, template: WorkflowTemplate) -> list[dict]:
+    """Step settings the job itself would refuse (engine.config_checks), per node.
+    Needs no Tapis, so it runs in mock mode too."""
+    nodes = db.query(WfNode).filter(WfNode.template_version_id == template.template_version_id).all()
+    registry = {
+        r.step_type_key: r
+        for r in db.query(StepTypeRegistry).filter(
+            StepTypeRegistry.step_type_key.in_({n.step_type_key for n in nodes})
+        )
+    }
+    def resolved(n: WfNode) -> dict:
+        reg = registry.get(n.step_type_key)
+        schema = (reg.config_schema or {}) if reg else {}
+        cfg = {k: v["default"] for k, v in schema.items() if isinstance(v, dict) and "default" in v}
+        cfg.update(n.default_config or {})
+        return cfg
+
+    by_id = {n.node_id: n for n in nodes}
+    edges = db.query(WfEdge).filter(WfEdge.template_version_id == template.template_version_id).all()
+    out = []
+    for n in nodes:
+        reg = registry.get(n.step_type_key)
+        cfg = resolved(n)
+        label = n.node_label or (reg.display_name if reg else None) or n.step_type_key
+        issues = config_checks.check(n.step_type_key, cfg)
+        if n.step_type_key == "flight_plan":
+            # The rates are per level, and the levels are set on the GeoPackage step feeding this one.
+            for e in edges:
+                src = by_id.get(e.source_node_id)
+                if e.target_node_id == n.node_id and src is not None and src.step_type_key == "geospatial":
+                    issues += config_checks.level_rate_match(cfg, resolved(src))
+        for i, (status, msg) in enumerate(issues):
+            out.append(_check(f"settings:{n.node_id}:{i}", label, FAIL if status == "fail" else WARN,
+                              msg, "Settings"))
+    return out
+
+
 def run(db: Session, template: WorkflowTemplate, cfg: dict, token: str | None) -> dict:
     """Run every check for launching `template` with run config `cfg` (the
     RunOptions plus the defaults _launch_run applies). Returns
     {ok, checks: [...], archive: {system, path}}."""
-    checks: list[dict] = []
+    checks: list[dict] = _settings_checks(db, template)
 
     if not use_real_tapis():
         checks.append(_check("tapis", "Tapis connection", SKIP,
                              "Mock mode — nothing to verify against.", "Account"))
-        return {"ok": True, "checks": checks, "archive": None}
+        return {"ok": not any(c["status"] == FAIL for c in checks), "checks": checks, "archive": None}
     if not token:
         checks.append(_check("tapis", "Tapis login", FAIL,
                              "No valid Tapis session — log in again.", "Account"))

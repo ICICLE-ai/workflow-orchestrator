@@ -3,6 +3,7 @@ import { Modal, Stack, Group, Button, NumberInput, Text, TextInput, Select, Badg
 import { TAPIS_SYSTEMS, preferredQueue } from "../lib/tapis";
 import { apiFetch } from "../lib/api";
 import { type RunDefaults, useRunDefaults } from "../lib/runDefaults";
+import TapisPathField from "./TapisPathField";
 
 // Defaults for a step's compute resources — applied to any node that hasn't
 // customized them yet. These become the Tapis job's nodeCount/coresPerNode/
@@ -204,21 +205,26 @@ export default function RunConfigModal({
           rightSection={queuesLoading ? <Loader size={14} /> : undefined}
           onChange={(v) => setValues((p) => ({ ...p, execQueue: v ?? "" }))}
         />
-        <TextInput
-          label="Job working directory"
-          description={
-            inheriting
-              ? "Available once this step is pinned to a system."
-              : "Where the job runs, on the execution system (relative to its root dir). Each job gets its own subfolder. Leave empty for the system's default."
-          }
-          placeholder={inheriting ? "—" : "System default"}
-          disabled={inheriting}
-          value={values.execWorkDir}
-          onChange={(e) => {
-            const v = e.currentTarget.value;
-            setValues((p) => ({ ...p, execWorkDir: v }));
-          }}
-        />
+        {inheriting ? (
+          <TextInput
+            label="Job working directory"
+            description="Available once this step is pinned to a system."
+            placeholder="—"
+            disabled
+            value=""
+          />
+        ) : (
+          <TapisPathField
+            label="Job working directory"
+            description="Where the job runs, on the execution system (relative to its root dir). Each job gets its own subfolder. Leave empty for the system's default."
+            placeholder="System default"
+            system={values.execSystem}
+            showSystemSelect={false}
+            selectType="dir"
+            path={values.execWorkDir}
+            onPathChange={(v) => setValues((p) => ({ ...p, execWorkDir: v }))}
+          />
+        )}
 
         <Divider label="Compute" labelPosition="left" />
 

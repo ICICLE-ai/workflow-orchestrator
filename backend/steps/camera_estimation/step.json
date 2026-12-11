@@ -1,0 +1,85 @@
+{
+  "step_type_key": "camera_estimation",
+  "resources": { "gpu": false },
+  "display_name": "📷 Camera Estimation",
+  "description": "For imagery without camera metadata (focal length, heading): measures the focal length (px) and each image's yaw from the overlap between consecutive frames, via the estimate-camera Tapis app. Input: a metadata CSV (filename, latitude, longitude, AGL[, timestamp]) and the image folder. Output: the same CSV with fx, fy, yaw columns — wire it to the GeoPackage step's metadata_csv input and set that step's geolocation to auto or ray (the footprint model ignores fx). Assumes a straight-down camera, steady height along each flight line and overlapping consecutive frames.",
+  "category": "Post-processing",
+  "icon": "camera",
+  "tapis_app_id": "estimate-camera",
+  "inputs": [
+    { "name": "images", "type": "image_dir" },
+    { "name": "metadata", "type": "csv_data" }
+  ],
+  "outputs": [
+    { "name": "camera_csv", "type": "csv_data", "output_path": "geo_cam.csv" },
+    { "name": "pairs_csv", "type": "csv_data", "output_path": "geo_cam_pairs.csv" }
+  ],
+  "config_schema": {
+    "fx": {
+      "type": "float",
+      "description": "Optional: a known focal length in pixels (at the images' size) to use instead of estimating it. Yaw is still estimated."
+    },
+    "window": {
+      "type": "int",
+      "description": "Frame pairs either side, along one flight line, averaged for each image's yaw.",
+      "default": 4
+    },
+    "line_turn_deg": {
+      "type": "float",
+      "description": "A change of course larger than this (degrees) starts a new flight line.",
+      "default": 20.0
+    },
+    "min_inliers": {
+      "type": "int",
+      "description": "Minimum matched features for a frame pair to count.",
+      "default": 40
+    },
+    "max_width": {
+      "type": "int",
+      "description": "Images are downscaled to this width (px) for matching; results are in full-size pixels.",
+      "default": 1280
+    }
+  },
+  "tapis_job": {
+    "name": "camera-estimation",
+    "appId": "estimate-camera",
+    "appVersion": "1.0.0",
+    "description": "Estimate focal length and yaw from consecutive-frame overlap",
+    "execSystemId": "${exec_system}",
+    "execSystemLogicalQueue": "${exec_queue}",
+    "archiveSystemId": "${archive_system}",
+    "archiveSystemDir": "${archive_dir}",
+    "nodeCount": 1,
+    "coresPerNode": 1,
+    "memoryMB": 4096,
+    "maxMinutes": 30,
+    "fileInputs": [
+      { "name": "images", "envKey": "images", "autoMountLocal": true, "sourceUrl": "${images}", "targetPath": "input/images" },
+      { "name": "metadata", "envKey": "metadata", "autoMountLocal": true, "sourceUrl": "${metadata}", "targetPath": "input/metadata.csv" }
+    ],
+    "parameterSet": {
+      "appArgs": [
+        { "name": "metadata", "arg": "--metadata /input/metadata.csv" },
+        { "name": "images", "arg": "--images /input/images" },
+        { "name": "out", "arg": "--out /output/geo_cam.csv" },
+        { "name": "fx", "arg": "--fx ${fx}", "if": "fx" },
+        { "name": "window", "arg": "--window ${window}" },
+        { "name": "line turn", "arg": "--line-turn-deg ${line_turn_deg}" },
+        { "name": "min inliers", "arg": "--min-inliers ${min_inliers}" },
+        { "name": "max width", "arg": "--max-width ${max_width}" }
+      ],
+      "schedulerOptions": [
+        { "name": "slurm account", "arg": "-A ${slurm_account}" },
+        { "name": "job name", "arg": "--job-name=camera-estimation" },
+        { "name": "cpu cores", "arg": "--cpus-per-task=1" }
+      ],
+      "containerArgs": [
+        { "name": "binding", "arg": "--bind $PWD/input:/input,$PWD/output:/output" }
+      ],
+      "envVariables": [
+        { "key": "OMP_NUM_THREADS", "value": "1" }
+      ],
+      "archiveFilter": { "includeLaunchFiles": false }
+    }
+  }
+}

@@ -1,0 +1,54 @@
+Bootstrap: docker
+From: python:3.13-slim-bookworm
+
+%files
+    estimate_camera_from_overlap.py /app/estimate_camera_from_overlap.py
+    requirements.txt /app/requirements.txt
+
+%environment
+    export PATH="/app:$PATH"
+    export PYTHONUNBUFFERED=1
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
+    export OMP_NUM_THREADS=1
+
+%post
+    cd /app
+    python3 -m pip install --upgrade pip
+    # Headless OpenCV wheel: no libGL/X11 needed in a slim image.
+    pip install --no-cache-dir -r /app/requirements.txt
+    # Fail the build, not the job, if ORB matching or geodesics are unavailable.
+    python3 -c "
+import cv2, numpy as np
+from pyproj import Geod
+orb = cv2.ORB_create(nfeatures=100)
+img = (np.random.default_rng(0).random((200, 200)) * 255).astype('uint8')
+kp, des = orb.detectAndCompute(img, None)
+assert kp, 'ORB found no keypoints'
+print('opencv', cv2.__version__, '| ORB OK |', Geod(ellps='WGS84').inv(0, 0, 0, 1)[2])
+"
+    chmod 755 /app/*.py
+
+%runscript
+    # Not `cd /app`: the paths given are relative to where the job runs.
+    exec python3 /app/estimate_camera_from_overlap.py "$@"
+
+%help
+    Estimates the focal length (px) and per-image yaw from the overlap between
+    consecutive frames, for imagery without camera metadata. Input: a metadata
+    CSV (filename, latitude, longitude, agl[, timestamp]) and the image folder.
+    Output: the same CSV with fx, fy, yaw added (feed it to the GeoPackage step's
+    metadata_csv input, with geolocation auto or ray), plus <out>_pairs.csv.
+
+    Build:
+        apptainer build estimate-camera.sif estimate_camera.def
+    Run:
+        apptainer run estimate-camera.sif --metadata geo.csv --images images --out geo_cam.csv
+
+    CPU only, one core.
+
+%labels
+    Maintainer "Brijesh Nanda <brundayogananda.1@osu.edu>"
+    Version "1.0.0"
+    Appname "estimate-camera"
+    Description "Focal length and yaw from consecutive-frame overlap (metadata CSV + images -> CSV with fx, fy, yaw)"

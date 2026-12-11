@@ -56,7 +56,7 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from models import StepTypeRegistry, StepTypePort, WfEdge, WfNode, WorkflowTemplate
-from engine import inline_steps, job_spec
+from engine import config_checks, inline_steps, job_spec
 
 # Tokens the runner substitutes. Kept as literal braces (not ${...}) so they
 # can never collide with job_spec's own placeholder syntax during render().
@@ -465,6 +465,8 @@ def build_bundle(
 
         out_ports = _ports(db, step_type, "output") if registry else []
         tapis_job = registry.tapis_job if registry else None
+        for _status, msg in config_checks.check(step_type, resolved):
+            warnings.append(f"{label}: {msg}")
 
         entry: dict = {
             "node_id": node_key,

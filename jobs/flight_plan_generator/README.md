@@ -57,8 +57,14 @@ Input is the GeoPackage written by [`generate_geopackage`](../generate_geopackag
 | `--battery-time-min` | *required* | Flight endurance per charge, minutes |
 | `--battery-reserve-pct` | `20.0` | Fraction of endurance held back as safety reserve |
 | `--transit-speed-mph` | spray speed | Speed on non-spraying legs |
-| `--home-lat` | *required* | Launch/return point latitude |
-| `--home-lon` | *required* | Launch/return point longitude |
+| `--home-lat` | field centre | Launch/return point latitude. Omitted (or `0, 0`): the `farm_boundary` centroid, else the spray zones'. A point more than 2 km from the field is warned about |
+| `--home-lon` | field centre | Launch/return point longitude |
+| `--level-rates` | none | Rate per spray level, `LEVEL=RATE` pairs matching the GeoPackage's `spray_decision` values, e.g. `Low=1 Medium=3 High=5` (binary mode: `Yes=2`). `0` = not flown; a sprayed level left out uses `--dispersion-rate-gpa`. Replaces any rates stored in the GeoPackage |
+| `--rate-unit` | `gal/acre` | Unit of `--level-rates`: `gal/acre` or `L/ha` (volume reported in gal or L) |
+| `--rate-control` | `speed` | Per-level rates only. `speed`: fixed nozzle flow, ground speed per zone. `flow`: one speed (from `--dispersion-rate-gpa`), flow per zone |
+| `--min-rate-gpa` | none | Warn when a zone's rate is below this minimum volume |
+| `--max-flow-gpm` | none | `flow` control: warn when a zone needs more flow than this |
+| `--max-speed-mph` | none | `speed` control: warn when a zone needs a faster speed than this |
 
 The job exits with an error if no zone has `spray_decision != "No"` — there is nothing to fly.
 
@@ -141,8 +147,16 @@ The same mission in EPSG:4326, for dropping into QGIS next to the spray zones be
 - **The sprayer stays on between zones.** Every coverage waypoint is generated as a spraying point, so travel from one zone to the next is timed at spray speed and charged against the tank. This is the conservative direction — budgets are never underestimated — but on fields with widely separated zones it will plan more cycles than strictly needed, and `--transit-speed-mph` only affects the return-to-home legs.
 - **A zone narrower than one swath** gets a single pass through its middle rather than being dropped.
 - **Zone ordering is greedy nearest-neighbor**, not an optimal tour. Good enough at field scale; it does not claim minimal transit.
-- **Zones are dissolved before planning**, so adjacent cells with different spray bands become one polygon flown at one rate. Banded `--spray-mode custom` output is planned at a single application rate, not per-band.
+- **Rates per level.** The GeoPackage step decides each cell's level; this step decides the rate per level (`--level-rates`). Each cell gets its level's rate (`rate × area_m2` is its volume), and cells are grouped by rate before dissolving. Without `--level-rates`, a `rate` column already in `spray_zones` (GeoPackages made with `generate_geopackage.py --spray-rates`) is used instead. Each zone is flown at its own rate, by speed or by flow (`--rate-control`), and spray waypoints in `flight_plan.json` carry `rate_gpa`, `speed_mph` and `flow_gpm`. `L/ha` rates are converted to gal/acre. With neither, all active cells are dissolved together and flown at `--dispersion-rate-gpa`, as before.
+- **Total spray volume** is the sum of the cells' volumes (rate × cell area). Without it, the total is rate × zone area. `meta` reports `total_spray_volume`, `volume_unit`, `tank_loads` and `tank_refills`. These differ from the path-based per-cycle `cum_volume_gal`, which charges travel between zones as spraying.
+- **Exporters use one cruise speed.** `export_flight_mission.py` still flies every zone at `meta.speed_mph`. With `--rate-control speed` and several rates, per-zone speeds are in the waypoints but not yet in the exported missions.
 - **Distances use a local flat-earth approximation** (364,000 ft per degree latitude, longitude scaled by `cos(lat)`) — consistent with the rest of this pipeline and accurate at single-field scale.
+
+## Tests
+
+```bash
+python tests/test_flight_plan.py   # 26 checks: unchanged plan without rates (vs the committed script), rates per level, rates stored in the GeoPackage, volumes, L/ha, home point
+```
 
 ## Container
 

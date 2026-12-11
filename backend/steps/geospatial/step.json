@@ -2,7 +2,7 @@
   "step_type_key": "geospatial",
   "resources": { "gpu": false },
   "display_name": "🌐 Geospatial (GeoPackage)",
-  "description": "Builds a GeoPackage (.gpkg) of weed/residue heatmap and farm-boundary layers from Harvest-style JSON results + image EXIF GPS, via the generate-geopackage Tapis app. Shapefile/GeoJSON/raw-GeoPackage exports are generated on demand via /api/pipeline-runs/{run_id}/geospatial/... (see backend/geospatial.py) — the GeoPackage itself is the only thing stored.",
+  "description": "Builds a GeoPackage (.gpkg) of graded spray zones (one spray level per grid cell; the Flight Plan step sets the rate per level), weed patches and farm-boundary layers from Harvest-style JSON results + image EXIF GPS, via the generate-geopackage Tapis app. Shapefile/GeoJSON/raw-GeoPackage exports are generated on demand via /api/pipeline-runs/{run_id}/geospatial/... (see backend/geospatial.py) — the GeoPackage itself is the only thing stored.",
   "category": "Post-processing",
   "icon": "map",
   "tapis_app_id": "generate-geopackage",
@@ -29,7 +29,7 @@
     },
     "spray_thresholds": {
       "type": "string",
-      "description": "spray_mode=custom only: space-separated integer count thresholds, one per spray_levels entry.",
+      "description": "spray_mode=custom only: space-separated starting values, one per spray_levels entry, lowest first. spray_metric=count: detections per cell; spray_metric=area: % of the cell covered by weed (e.g. '0.01 25 50', 0.01 = any weed).",
       "default": ""
     },
     "grid_width": {

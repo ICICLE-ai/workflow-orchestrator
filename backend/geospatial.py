@@ -282,6 +282,41 @@ def _list_layer_names(gpkg_path: str) -> list:
     return [r[0] for r in rows]
 
 
+def _read_legend(gpkg_path: str) -> dict:
+    """The spray legend the 'geospatial' step writes into its GeoPackage: the
+    non-spatial 'spray_legend' table (one row per spray decision, with its
+    threshold and rate) plus the grid's CRS and cell size from spray_zones.
+
+    Older GeoPackages have neither; every part missing comes back empty, so the
+    viewer falls back to the run's settings. Read with sqlite3, like
+    _list_layer_names, so an odd layer elsewhere in the file can't break it."""
+    out: dict = {"rows": [], "grid": None}
+    conn = sqlite3.connect(gpkg_path)
+    try:
+        tables = {r[0] for r in conn.execute("SELECT table_name FROM gpkg_contents").fetchall()}
+        if "spray_legend" in tables:
+            cur = conn.execute('SELECT * FROM "spray_legend" ORDER BY level_index')
+            cols = [c[0] for c in cur.description]
+            out["rows"] = [dict(zip(cols, r)) for r in cur.fetchall()]
+        if "spray_zones" in tables:
+            cols = {r[1] for r in conn.execute('PRAGMA table_info("spray_zones")').fetchall()}
+            if {"grid_epsg", "grid_cell_m"} <= cols:
+                r = conn.execute('SELECT grid_epsg, grid_cell_m FROM "spray_zones" LIMIT 1').fetchone()
+                if r:
+                    out["grid"] = {"epsg": r[0], "cell_m": r[1]}
+    finally:
+        conn.close()
+    return out
+
+
+def _legend_at(system: str, path: str, user: AppUser, db: Session) -> dict:
+    gpkg_path = _cached_gpkg(system, path, user, db)
+    try:
+        return _read_legend(gpkg_path)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not read the spray legend: {e}")
+
+
 def _list_labels_at(system: str, path: str, user: AppUser, db: Session) -> dict:
     gpkg_path = _cached_gpkg(system, path, user, db)
     try:
@@ -435,6 +470,14 @@ def get_config(run_id: int, db: Session = Depends(get_db), user: AppUser = Depen
     }
 
 
+@router.get("/legend")
+def get_legend(run_id: int, db: Session = Depends(get_db), user: AppUser = Depends(_current_user)):
+    """Spray legend (levels, thresholds, rates) and grid CRS/cell size, read
+    from the GeoPackage itself — see _read_legend."""
+    system, path = _gpkg_tapis_location(run_id, db, user)
+    return _legend_at(system, path, user, db)
+
+
 @router.get("/missing")
 def list_missing(run_id: int, db: Session = Depends(get_db), user: AppUser = Depends(_current_user)):
     """Expected entries with no corresponding source imagery/data.
@@ -499,6 +542,12 @@ def download_gpkg(run_id: int, label: str, db: Session = Depends(get_db), user: 
 def preview_labels(uri: str, db: Session = Depends(get_db), user: AppUser = Depends(_current_user)):
     system, path = _resolve_uri_param(uri)
     return _list_labels_at(system, path, user, db)
+
+
+@preview_router.get("/legend")
+def preview_legend(uri: str, db: Session = Depends(get_db), user: AppUser = Depends(_current_user)):
+    system, path = _resolve_uri_param(uri)
+    return _legend_at(system, path, user, db)
 
 
 @preview_router.get("/missing")
