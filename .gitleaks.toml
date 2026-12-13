@@ -46,7 +46,7 @@ tags = ["tapis", "capability-url", "pre-authenticated"]
     # when it is added to image_sources.json; that keeps every new one a
     # deliberate choice rather than letting the whole file through.
     '''457c3311-cf84-4828-b0e5-9661ee7ab0f3-010''',  # few_shot_detection
-    '''6f44fec5-9b2c-4ecf-adeb-c91033e4445f-010''',  # opencv-preprocess
+    '''6f44fec5-9b2c-4ecf-adeb-c91033e4445f-010''',  # opencv-preprocess-wf
     '''13157e55-7514-481e-966b-ff4cc091dd75-010''',  # generate-flight-plan
     '''0ed4e6d4-d290-4ce7-bd33-950dc2584b4a-010''',  # generate-geopackage
     '''8d2f6836-8bb9-4796-b3e3-0354fa634cc5-010''',  # export-flight-mission

@@ -1594,11 +1594,20 @@ def get_step_logs(run_id: int, node_id: int, db: Session = Depends(get_db), user
         # and the job's progress while it runs. Read through the Files API, so
         # it's readable from the moment the job starts, not only once it ends.
         text, status = _read_job_log_tail(base, headers, jd)
+        reason = ""
         # The jobs output API only serves a job that has ended.
         if text is None and result["tapis_job_status"] in _TAPIS_TERMINAL_STATUSES:
             out = _httpx.get(f"{base}/v3/jobs/{uuid}/output/download/tapisjob.out",
                              headers=headers, timeout=30)
-            text, status = (out.text, 200) if out.status_code == 200 else (None, out.status_code)
+            if out.status_code == 200:
+                text, status = out.text, 200
+            else:
+                status = out.status_code
+                # Tapis says why (e.g. the output dir was cleaned up) — pass it on.
+                try:
+                    reason = out.json().get("message") or ""
+                except ValueError:
+                    reason = ""
         if text is not None:
             result["job_output"] = _clean_job_log(text)[-_LOG_TAIL_CHARS:]
         elif result["tapis_job_status"] in _TAPIS_PRE_RUN_STATUSES:
@@ -1609,7 +1618,8 @@ def get_step_logs(run_id: int, node_id: int, db: Session = Depends(get_db), user
             result["logs_note"] = ("The job is running in Slurm, but its output file hasn't been created yet — "
                                    "usually the compute node is still starting up. This updates automatically.")
         else:
-            result["logs_note"] = f"Container output not available (HTTP {status})."
+            result["logs_note"] = (f"Container output not available (HTTP {status})"
+                                   + (f": {reason}" if reason else "."))
     except Exception as e:
         result["logs_note"] = f"Could not reach Tapis for logs: {type(e).__name__}"
 

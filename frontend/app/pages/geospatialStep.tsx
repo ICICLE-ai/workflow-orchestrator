@@ -292,7 +292,7 @@ export default function GeospatialStepPanel(props: StepPanelProps) {
           }}
           options={[
             { value: "binary", title: "Spray or don't", text: sprayByArea ? "Spray when the weed share reaches the minimum below." : "Spray any cell with at least one detection." },
-            { value: "custom", title: "Spray rates", text: "Name levels (e.g. Low / Medium / High) and when each one starts." },
+            { value: "custom", title: "Spray levels", text: "Name levels (e.g. Low / Medium / High) and when each one starts. The Flight Plan step sets the rate for each." },
           ]}
         />
 

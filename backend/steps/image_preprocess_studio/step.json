@@ -4,7 +4,7 @@
    "display_name": "Image preprocessing studio",
    "description": "Visualize OpenCV operations & submit a batch job for pre-processing",
    "category": "Data Pre-processing",
-   "tapis_app_id": "opencv-preprocess",
+   "tapis_app_id": "opencv-preprocess-wf",
    "inputs": [
       { "name": "source_dir", "type": "image_dir" }
    ],
@@ -28,7 +28,7 @@
    },
    "tapis_job": {
       "name": "opencv-preprocess-20260716-1530",
-      "appId": "opencv-preprocess",
+      "appId": "opencv-preprocess-wf",
       "appVersion": "1.0.0",
       "description": "Recursive OpenCV pre-processing from the Image Playground",
       "execSystemId": "${exec_system}",

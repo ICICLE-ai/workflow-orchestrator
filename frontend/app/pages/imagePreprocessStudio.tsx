@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, Suspense, lazy } from "react";
-import { Group, TextInput, Button, Loader, Stack, Popover, Select, Paper, Text, Alert, CloseButton, Progress, Overlay, Center, Switch } from "@mantine/core";
+import { Group, TextInput, Button, Loader, Stack, Popover, Select, Paper, Text, Alert, CloseButton, Progress, Overlay, Center, Switch, Modal, Code } from "@mantine/core";
 import { IconDeviceFloppy, IconSettings, IconAlertTriangle, IconCheck, IconFiles } from "@tabler/icons-react";
 import { notifications } from "@mantine/notifications";
 import type { StepPanelProps } from "./types";
 import { apiFetch } from "../lib/api";
 import { TAPIS_SYSTEMS, resolveWiredLocation } from "../lib/tapis";
 import TapisDirectoryBrowser, { parentOf } from "../components/TapisDirectoryBrowser";
+import TapisPathField from "../components/TapisPathField";
 // Type-only imports — erased at build, so the heavy opencv-js package is NOT
 // pulled into the SSR bundle. The runtime component is loaded lazily below.
 import type { FileSource, RemoteFile } from "@icicle-ai/opencv-image-playground";
@@ -32,7 +33,7 @@ const IMAGE_EXT = /\.(jpe?g|png|bmp|tiff?|webp|gif)$/i;
 const qs = (system: string, path: string) =>
   `system=${encodeURIComponent(system)}&path=${encodeURIComponent(path)}`;
 
-export default function ImagePreprocessStudioPanel({ config, onChange, step, connectedInputs }: StepPanelProps) {
+export default function ImagePreprocessStudioPanel({ config, onChange, step, connectedInputs, onSave, setBeforeSave }: StepPanelProps) {
   const defaultSystem = useDefaultSystem();
   // Render the playground only after mount so its opencv-js WASM never runs on
   // the server.
@@ -346,6 +347,38 @@ export default function ImagePreprocessStudioPanel({ config, onChange, step, con
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedTo, setSavedTo] = useState<string | null>(null);
 
+  // What "saved" means for the close prompt below: the pipeline as it was last
+  // written to a file, kept on the node config so it holds across reopening.
+  // Unsaved = there is at least one operation and it differs from that copy.
+  const opsJson = JSON.stringify(config.operations ?? {});
+  const hasOps = ((config.operations as Pipeline | undefined)?.steps?.length ?? 0) > 0;
+  const opsUnsaved = hasOps && config.operations_saved_json !== opsJson;
+
+  // Write the current pipeline to `target` on `system`, and record it as saved.
+  // Throws with Tapis's own message on failure.
+  const uploadOperations = async (target: string) => {
+    const current = configRef.current;
+    const res = await studioFetch(`/api/tapis-files/upload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        system,
+        path: target,
+        content: JSON.stringify(current.operations ?? {}, null, 2),
+      }),
+    });
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      throw new Error(e.detail || `HTTP ${res.status} ${res.statusText}`.trim());
+    }
+    onChange({
+      ...current,
+      operations_saved_json: JSON.stringify(current.operations ?? {}),
+      operations_saved_to: target,
+      operations_saved_system: system,
+    });
+  };
+
   const savePipeline = async () => {
     setSaveError(null);
     setSavedTo(null);
@@ -371,19 +404,7 @@ export default function ImagePreprocessStudioPanel({ config, onChange, step, con
 
     setSaving(true);
     try {
-      const res = await studioFetch(`/api/tapis-files/upload`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          system,
-          path: saveTarget,
-          content: JSON.stringify(config.operations ?? {}, null, 2),
-        }),
-      });
-      if (!res.ok) {
-        const e = await res.json().catch(() => ({}));
-        throw new Error(e.detail || `HTTP ${res.status} ${res.statusText}`.trim());
-      }
+      await uploadOperations(saveTarget);
       setSavedTo(saveTarget);
       notifications.show({ color: "green", message: `Saved to ${saveTarget}` });
     } catch (err: any) {
@@ -392,6 +413,75 @@ export default function ImagePreprocessStudioPanel({ config, onChange, step, con
       notifications.show({ color: "red", title: "Save failed", message });
     } finally {
       setSaving(false);
+    }
+  };
+
+  // "Save & Close" with operations never written to a file: hold the close and
+  // ask for a folder to put operations.json in first (see setBeforeSave).
+  const [closePromptOpen, setClosePromptOpen] = useState(false);
+  const [promptDir, setPromptDir] = useState("");
+  const [promptSaving, setPromptSaving] = useState(false);
+  const [promptError, setPromptError] = useState<string | null>(null);
+
+  // The guard is registered once; it reads the latest state through refs.
+  const opsUnsavedRef = useRef(opsUnsaved);
+  opsUnsavedRef.current = opsUnsaved;
+  const defaultPromptDirRef = useRef("");
+  defaultPromptDirRef.current =
+    (config.operations_saved_system === system && config.operations_saved_to
+      ? parentOf(String(config.operations_saved_to))
+      : "") ||
+    (saveTarget ? parentOf(saveTarget) : "");
+  useEffect(() => {
+    if (!setBeforeSave) return;
+    setBeforeSave(() => {
+      if (!opsUnsavedRef.current) return true;
+      setPromptDir(defaultPromptDirRef.current);
+      setPromptError(null);
+      setClosePromptOpen(true);
+      return false;
+    });
+    return () => setBeforeSave(null);
+  }, [setBeforeSave]);
+
+  // onSave() once the config change from the same handler has landed: called
+  // straight after onChange() it would still persist the previous config (the
+  // modal hands down a fresh onSave closure on its next render). Same pattern
+  // as smartLabeler's schedulePersist.
+  const [persistTick, setPersistTick] = useState(0);
+  const pendingPersistRef = useRef(false);
+  const persistAndClose = () => {
+    pendingPersistRef.current = true;
+    setPersistTick((t) => t + 1);
+  };
+  useEffect(() => {
+    if (!pendingPersistRef.current) return;
+    pendingPersistRef.current = false;
+    onSave();
+  }, [persistTick, onSave]);
+
+  const promptTarget = promptDir.trim() ? `${promptDir.trim().replace(/\/+$/, "")}/operations.json` : "";
+
+  const saveFromPrompt = async () => {
+    setPromptError(null);
+    if (!system) {
+      setPromptError("Pick a Tapis system first (top-left of the studio toolbar).");
+      return;
+    }
+    if (!promptTarget) {
+      setPromptError("Choose or type a folder to save operations.json in.");
+      return;
+    }
+    setPromptSaving(true);
+    try {
+      await uploadOperations(promptTarget);
+      notifications.show({ color: "green", message: `Saved to ${promptTarget}` });
+      setClosePromptOpen(false);
+      persistAndClose();
+    } catch (err: any) {
+      setPromptError(err?.message || "Could not save (network error).");
+    } finally {
+      setPromptSaving(false);
     }
   };
 
@@ -634,6 +724,63 @@ export default function ImagePreprocessStudioPanel({ config, onChange, step, con
           );
         })()}
       </Paper>
+
+      {/* Above the studio's own toolbar (10001) and the modal's floating
+          buttons; the folder browser it opens goes above this in turn. */}
+      <Modal
+        opened={closePromptOpen}
+        onClose={() => !promptSaving && setClosePromptOpen(false)}
+        title="Save operations.json before closing"
+        centered
+        zIndex={10010}
+        closeOnClickOutside={!promptSaving}
+      >
+        <Stack gap="sm">
+          <Text size="sm">
+            Your preprocessing operations haven't been saved to a file yet. Choose or type a folder
+            on <b>{system || "—"}</b> to save <Code>operations.json</Code> in.
+          </Text>
+          <TapisPathField
+            label="Folder"
+            system={system}
+            showSystemSelect={false}
+            selectType="dir"
+            path={promptDir}
+            placeholder="/path/to/folder"
+            onPathChange={(p) => { setPromptDir(p); setPromptError(null); }}
+            browserZIndex={10020}
+          />
+          {promptTarget && (
+            <Text size="xs" c="dimmed" style={{ overflowWrap: "anywhere" }}>
+              Will write: {promptTarget}
+            </Text>
+          )}
+          {promptError && (
+            <Alert color="red" variant="light" icon={<IconAlertTriangle size={16} />} py={6}>
+              <Text size="xs" style={{ wordBreak: "break-word" }}>{promptError}</Text>
+            </Alert>
+          )}
+          <Group justify="space-between" mt="xs">
+            <Button
+              variant="subtle"
+              color="gray"
+              size="xs"
+              disabled={promptSaving}
+              onClick={() => { setClosePromptOpen(false); persistAndClose(); }}
+            >
+              Close without saving the file
+            </Button>
+            <Group gap="xs">
+              <Button variant="default" disabled={promptSaving} onClick={() => setClosePromptOpen(false)}>
+                Back to studio
+              </Button>
+              <Button loading={promptSaving} disabled={!promptTarget} onClick={saveFromPrompt}>
+                Save and close
+              </Button>
+            </Group>
+          </Group>
+        </Stack>
+      </Modal>
 
       <TapisDirectoryBrowser
         opened={browserOpen}

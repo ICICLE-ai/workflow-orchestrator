@@ -79,7 +79,12 @@ export interface StepPanelProps {
   // rather than erroring.
   runId?: number;
   // Persist the working config to the node and close (the modal's Save action).
+  // Calling it from the panel skips any guard set through setBeforeSave.
   onSave: () => void;
+  // Optional: hold the modal's own Save button. The guard runs when the user
+  // clicks it; return false to keep the modal open (e.g. to ask something
+  // first), then call onSave() yourself when ready. Pass null to remove it.
+  setBeforeSave?: (guard: (() => boolean) | null) => void;
   // Close without persisting (the modal's Cancel action).
   onClose: () => void;
 }

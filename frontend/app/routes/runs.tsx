@@ -86,6 +86,20 @@ export function StepLogsModal({ runId, nodeId, stepType, config, opened, onClose
     if (el && followRef.current) el.scrollTop = el.scrollHeight;
   }, [logs?.job_output]);
 
+  // While the step is still going, re-read its log so the output grows in
+  // place. Keeps the last good copy on a failed refresh.
+  const stillRunning = opened && nodeId != null && ["pending", "running"].includes(logs?.status);
+  useEffect(() => {
+    if (!stillRunning) return;
+    const id = setInterval(() => {
+      apiFetch(`/api/pipeline-runs/${runId}/step/${nodeId}/logs`)
+        .then((r) => r.ok ? r.json() : null)
+        .then((d) => { if (d) setLogs(d); })
+        .catch(() => {});
+    }, 5000);
+    return () => clearInterval(id);
+  }, [stillRunning, runId, nodeId]);
+
   return (
     <Modal opened={opened} onClose={onClose} size="xl" title={`Logs — ${stepType || 'step'} #${nodeId}`}>
       {config && Object.keys(config).length > 0 && (

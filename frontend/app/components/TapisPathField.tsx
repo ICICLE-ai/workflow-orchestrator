@@ -99,6 +99,7 @@ export default function TapisPathField({
   placeholder,
   onSystemChange,
   onPathChange,
+  browserZIndex,
 }: {
   label: string;
   description?: string;
@@ -121,6 +122,9 @@ export default function TapisPathField({
   placeholder?: string;
   onSystemChange?: (system: string) => void;
   onPathChange: (path: string) => void;
+  // Stacking order of the browse dialog, for a field inside something drawn
+  // above the default layers (e.g. a full-screen panel's own prompts).
+  browserZIndex?: number;
 }) {
   const isNodeLocal = system === NODE_LOCAL_SYSTEM;
   // "My node" isn't on Tapis, so there's nothing to browse.
@@ -304,6 +308,7 @@ export default function TapisPathField({
           systemId={system}
           path={browseFrom}
           selectMode={{ mode: "single", types: [selectType] }}
+          zIndex={browserZIndex}
           toggle={() => setBrowserOpen(false)}
           onSelect={(_systemId: string | null, files: TapisFileEntry[]) => {
             if (files[0]) onPathChange(mapPickedPath(files[0].path));

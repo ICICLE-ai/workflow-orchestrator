@@ -268,6 +268,30 @@ def _normalize_file_inputs(rendered: dict) -> None:
             item["sourceUrl"] = fixed
 
 
+# Apps registered separately for one exec system, keyed by that system and then
+# by the app id the step.json names. A job submitted to the system runs the
+# system's own copy instead (its own containerImage, paths, scheduler options);
+# every other system keeps the step.json's app. Versions are fixed here, not
+# carried over from the step.json, since the two apps are versioned separately.
+EXEC_SYSTEM_APPS: dict[str, dict[str, tuple[str, str]]] = {
+    "expanse-tapis-static": {
+        "opencv-preprocess-wf": ("opencv-preprocess-expanse", "1.0.0"),
+        "trainer": ("trainer-expanse", "1.0.0"),
+        "wf-utils": ("wf-utils-expanse", "1.0.0"),
+        "wf_inference": ("wf_inference_expanse", "1.0.0"),
+    },
+}
+
+
+def _apply_exec_system_app(rendered: dict) -> None:
+    """Swap appId/appVersion for the exec system's own app, if it has one."""
+    swap = EXEC_SYSTEM_APPS.get(rendered.get("execSystemId") or "", {}).get(rendered.get("appId") or "")
+    if swap:
+        print(f"[job_spec] {rendered['execSystemId']}: app {rendered['appId']} "
+              f"{rendered.get('appVersion')} -> {swap[0]} {swap[1]}")
+        rendered["appId"], rendered["appVersion"] = swap
+
+
 def render(template, context: dict):
     """Render a Tapis job template: substitute placeholders, then set/drop fields
     that depend on the chosen exec system rather than the step's own template.
@@ -281,6 +305,8 @@ def render(template, context: dict):
       separately in archiveSystemId (see _normalize_archive_dir).
     - fileInput sourceUrls that ended up with a scheme inside a scheme are
       collapsed to the inner URI (see _normalize_file_inputs).
+    - appId/appVersion become the exec system's own app when it has one
+      (see EXEC_SYSTEM_APPS).
     """
     rendered = _render_value(template, context)
 
@@ -303,6 +329,7 @@ def render(template, context: dict):
         _normalize_archive_dir(rendered, context)
         _normalize_file_inputs(rendered)
         _warn_on_comma_env_values(rendered)
+        _apply_exec_system_app(rendered)
 
     return rendered
 

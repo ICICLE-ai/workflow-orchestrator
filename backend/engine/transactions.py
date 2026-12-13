@@ -365,13 +365,16 @@ def _exec_system_dirs(exec_system: str, slurm_account: str, username: str = "",
     us) — left as literal text here since our own ${...} substitution only
     replaces keys actually present in the context dict, and "JobUUID" never is.
 
-    The output dir is <exec dir>/output on every system: the apps write their
-    results to $PWD/output, and downstream steps find them there. A step that
-    writes elsewhere names its own subfolder (see job_spec.render).
+    The output dir is ALWAYS <exec dir>/output, on every system: it is where
+    every step writes (`/job/output` under `--bind $PWD:/job`, or
+    `--bind $PWD/output:/output`) and where the single-job runner puts its
+    workdir. Output port paths are resolved against it, so an exec-dir-level
+    output dir (what Expanse used to get) recorded every port without the
+    `output/` segment — a downstream step then looked for a file that isn't there.
+    A step that writes elsewhere names its own subfolder (see job_spec.render).
     """
     if work_dir.strip():
         base = f"{work_dir.strip().rstrip('/')}/${{JobUUID}}"
-        # Same layout as the system's default, just rooted elsewhere.
         return (base, base, f"{base}/output")
     if exec_system in _OSC_EXEC_SYSTEMS:
         base = f"/fs/scratch/{slurm_account}/harvest_jobs/${{JobUUID}}"

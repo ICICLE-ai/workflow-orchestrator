@@ -29,7 +29,7 @@ from engine.transactions import (
 from engine.tapis import TapisV3, copy_tapis_path, resolve_latest_file, use_real_tapis
 from engine import inline_steps
 from engine import job_spec
-from engine.bind_inputs import localize_file_inputs
+from engine.bind_inputs import EXEC_SYSTEM_BINDS, add_exec_system_binds, localize_file_inputs
 from engine import secrets as secrets_store
 from engine import single_job
 
@@ -347,6 +347,15 @@ def execute_node_workflow(node_key: str, run_id: int, orchestrator_workflow_id: 
         # are still staged.
         rendered = localize_file_inputs(rendered, run_id, ctx.get("containers_dir"),
                                         stage_files=ctx.get("stage_files", False))
+        # Fixed per-system binds (/demo/workflow/containers on
+        # expanse-tapis-static), resolved against the system's rootDir. Added
+        # whether or not the run stages files: they aren't inputs but paths the
+        # job itself expects to find. Only
+        # called for a system that has some: it's a DBOS step, and adding a
+        # step to every job would change the recorded step order that runs
+        # in progress on other systems are replayed against after a restart.
+        if rendered.get("execSystemId") in EXEC_SYSTEM_BINDS:
+            rendered = add_exec_system_binds(rendered, run_id)
         # No archive fields in the job: outputs stay in the job's own output dir
         # and downstream steps read (bind) them from there; a sink copies one
         # out when the user wants it kept. Tapis then takes the archive target

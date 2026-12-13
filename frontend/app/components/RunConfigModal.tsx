@@ -17,7 +17,7 @@ import TapisPathField from "./TapisPathField";
 // the system's own derived job directory (transactions._exec_system_dirs).
 export const RUN_CONFIG_DEFAULTS = {
   nodeCount: 1,
-  coresPerNode: 8,
+  coresPerNode: 2,
   memoryMB: 16000,
   maxMinutes: 45,
   gpus: 0,

@@ -261,6 +261,8 @@ The platform runs this job as the **🌐 Geospatial (GeoPackage)** step (`backen
 - Every v2 option is a step setting, and each flag is passed **only when its setting differs from the default**. A node with default settings therefore sends exactly the v1 command line — saved templates render the same job as before, and still run on a v1 container.
 - Optional inputs: `metadata_csv` (`csv_data`, staged as `/input/metadata.csv`) and `boundary` (`geopackage`, staged as `/input/boundary.gpkg`). A wired boundary is used unless `boundary_mode` is `footprints`.
 - Extra output: `geolocation_report` (`geolocation_report.csv`).
+- The step sets **spray levels only**. Rates per level are set in the **Flight Plan** step (`generate_flight_plan.py --level-rates`), so the step never passes `--spray-rates`, `--rate-mode`, `--label-rate` or `--rate-unit`; those flags are for running the script on its own.
+- GeoPackages from this version carry a `spray_legend` table (level, starting value, cells, area). The Geospatial Map Viewer builds its legend from it, and falls back to the step settings for older GeoPackages.
 - Changing any v2 setting needs the v2 container: rebuild the `.sif` from `generate_geopackage.def`, publish it, and point `generate-geopackage` in `backend/image_sources.json` (and the Tapis app's container image) at it. A v1 container fails such a run with `unrecognized arguments`.
 
 ## Pipeline position
