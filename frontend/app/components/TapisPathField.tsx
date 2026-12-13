@@ -95,8 +95,11 @@ export default function TapisPathField({
   mapPickedPath = (p) => p,
   toSystemPath = (p) => p,
   browseDisabledReason: browseDisabledProp,
+  size = "sm",
+  placeholder,
   onSystemChange,
   onPathChange,
+  browserZIndex,
 }: {
   label: string;
   description?: string;
@@ -113,8 +116,15 @@ export default function TapisPathField({
   toSystemPath?: (path: string) => string;
   // When set, Browse is disabled and this explains why (on hover).
   browseDisabledReason?: string;
+  // "xs" for compact forms (the run settings drawer).
+  size?: "xs" | "sm";
+  // Overrides the default "/path/to/…" hint.
+  placeholder?: string;
   onSystemChange?: (system: string) => void;
   onPathChange: (path: string) => void;
+  // Stacking order of the browse dialog, for a field inside something drawn
+  // above the default layers (e.g. a full-screen panel's own prompts).
+  browserZIndex?: number;
 }) {
   const isNodeLocal = system === NODE_LOCAL_SYSTEM;
   // "My node" isn't on Tapis, so there's nothing to browse.
@@ -206,12 +216,12 @@ export default function TapisPathField({
 
   return (
     <Stack gap={4}>
-      <Text size="sm" fw={500}>{label}</Text>
+      <Text size={size} fw={500}>{label}</Text>
       {description && <Text size="xs" c="dimmed">{description}</Text>}
       <Group gap="xs" wrap="nowrap" align="center">
         {showSystemSelect && (
           <Select
-            size="sm"
+            size={size}
             placeholder="System"
             data={PATH_SYSTEM_OPTIONS}
             value={system || null}
@@ -221,10 +231,10 @@ export default function TapisPathField({
           />
         )}
         <TextInput
-          size="sm"
+          size={size}
           style={{ flex: 1 }}
           placeholder={
-            isNodeLocal
+            placeholder ? placeholder : isNodeLocal
               ? "/path/on/your/node"
               : selectType === "dir" ? "/path/to/directory" : "/path/to/file"
           }
@@ -258,7 +268,7 @@ export default function TapisPathField({
           {/* Wrapped so the tooltip still fires: a disabled button gets no pointer events. */}
           <span style={{ display: "inline-flex" }}>
             <Button
-              size="sm"
+              size={size}
               variant="default"
               onClick={openBrowser}
               loading={opening}
@@ -298,6 +308,7 @@ export default function TapisPathField({
           systemId={system}
           path={browseFrom}
           selectMode={{ mode: "single", types: [selectType] }}
+          zIndex={browserZIndex}
           toggle={() => setBrowserOpen(false)}
           onSelect={(_systemId: string | null, files: TapisFileEntry[]) => {
             if (files[0]) onPathChange(mapPickedPath(files[0].path));

@@ -97,6 +97,9 @@ def run_yolo_inference(args, output_dir: Path):
     print(f"INFO: Running YOLO {args.task} inference on {args.data}...")
     # Ultralytics wants a GPU index rather than "cuda" on older releases.
     device = 0 if args.device == "cuda" else args.device
+    # stream=True yields one Results at a time. Without it Ultralytics returns
+    # a list of every image's Results, each keeping its boxes/masks on the GPU,
+    # so a large folder (especially with segment masks) runs CUDA out of memory.
     results = model.predict(
         source=args.data,
         conf=args.conf,
@@ -106,11 +109,13 @@ def run_yolo_inference(args, output_dir: Path):
         save_json=True,
         project=str(output_dir),
         name="predictions",
+        stream=True,
+        verbose=False,
     )
 
-    # Build predictions JSON
+    # Build predictions JSON, keeping only plain Python values per image
     predictions = []
-    for r in results:
+    for n, r in enumerate(results, 1):
         pred = {
             "image": Path(r.path).name,
             "predictions": [],
@@ -142,6 +147,8 @@ def run_yolo_inference(args, output_dir: Path):
                     "_bbox": r.boxes.xyxy[i].tolist(),
                 })
         predictions.append(pred)
+        if n % 50 == 0:
+            print(f"  Processed {n} images")
 
     return predictions
 

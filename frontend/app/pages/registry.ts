@@ -16,6 +16,7 @@ import ScoutingMissionPanel from "./scoutingMission";
 import MissionExportPanel from "./missionExport";
 import ZeroShotAnnotationPanel from "./zeroShotAnnotation";
 import AnnotationFormatAdapterPanel from "./annotationFormatAdapter";
+import GeospatialStepPanel from "./geospatialStep";
 
 // Map of step_type_key -> custom settings page component.
 //
@@ -40,6 +41,7 @@ export const stepPanels: Record<string, ComponentType<StepPanelProps>> = {
   mission_export: MissionExportPanel,
   zero_shot_annotation: ZeroShotAnnotationPanel,
   annotation_format_adapter: AnnotationFormatAdapterPanel,
+  geospatial: GeospatialStepPanel,
 };
 
 // Resolve the registered panel for a step type, or undefined if none.

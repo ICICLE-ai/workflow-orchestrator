@@ -23,7 +23,11 @@ output becomes `tapis://wf-local-run-<run_id>/<node_id>/<port>/...`, and the
 two file endpoints serve that system from storage (owner-checked) instead of
 asking Tapis. Every panel that reads a run's outputs therefore works on an
 imported run unchanged. An output that was NOT packed (weights, image folders)
-keeps its path on the node, which the UI already treats as unbrowsable.
+keeps its path on the node. When the importer says which Tapis system the
+node's filesystem is reachable through (`node_system`, e.g. the HPC system the
+runner ran on), such a path becomes `tapis://<node_system><path>` instead, so a
+large output the runner left behind (a GeoPackage over the packing limit) is
+still read straight from the node's storage.
 """
 from __future__ import annotations
 
@@ -131,6 +135,35 @@ def find_existing(runs_query, report: dict) -> PipelineRun | None:
 
 # --- creating the run ----------------------------------------------------------
 
+def on_node_system(location, node_system: str | None):
+    """A bare absolute path on the node as a tapis:// URI on node_system; anything else unchanged."""
+    if node_system and isinstance(location, str) and location.startswith("/"):
+        return f"tapis://{node_system}{location}"
+    return location
+
+
+def attach_node_system(db: Session, run: PipelineRun, node_system: str) -> int:
+    """Point an already-imported run's unpacked outputs (and the configs wired to
+    them) at node_system. Returns how many values changed."""
+    steps = db.query(RunStep).filter(RunStep.run_id == run.run_id).all()
+    bare = {v for s in steps for v in (s.outputs or {}).values()
+            if isinstance(v, str) and v.startswith("/")}
+    changed = 0
+    for s in steps:
+        for attr in ("outputs", "config"):
+            values = dict(getattr(s, attr) or {})
+            for k, v in values.items():
+                if isinstance(v, str) and v in bare:
+                    values[k] = on_node_system(v, node_system)
+                    changed += 1
+            setattr(s, attr, values)
+    fc = dict(run.frozen_config or {})
+    fc["node_system"] = node_system
+    run.frozen_config = fc
+    db.commit()
+    return changed
+
+
 def _ts(value) -> datetime | None:
     try:
         return datetime.fromisoformat(str(value))
@@ -145,7 +178,8 @@ def _safe_member(name: str) -> PurePosixPath | None:
     return p
 
 
-def create_run(db: Session, user, template, report: dict, zf: zipfile.ZipFile) -> PipelineRun:
+def create_run(db: Session, user, template, report: dict, zf: zipfile.ZipFile,
+               node_system: str | None = None) -> PipelineRun:
     nodes = {str(n.node_id): n for n in db.query(WfNode).filter(
         WfNode.template_version_id == template.template_version_id).all()}
     steps = {str(s.get("node_id")): s for s in report["steps"]}
@@ -172,6 +206,7 @@ def create_run(db: Session, user, template, report: dict, zf: zipfile.ZipFile) -
             "host": report.get("host"),
             "runner_version": report.get("runner_version"),
             "seconds": report.get("seconds"),
+            "node_system": node_system,
         },
     )
     db.add(run)
@@ -194,14 +229,18 @@ def create_run(db: Session, user, template, report: dict, zf: zipfile.ZipFile) -
                         rel += f"/{art['files'][0]}"
                     ports[port] = f"tapis://{system}{rel}"
                 else:
-                    ports[port] = location
+                    ports[port] = on_node_system(location, node_system)
             outputs[nid] = ports
 
         # A step's config as the run page shows it: its own design config plus
         # every wired input resolved to the upstream output (what
         # workflows._resolve_inputs records on the platform). This is what lets
         # a design-time panel such as Visualization open on the run's results.
-        for nid, node in nodes.items():
+        # Upstream first, so a source node's outputs exist before anything
+        # downstream of it resolves its wires.
+        from engine.workflows import source_outputs
+        for nid in _upstream_first(nodes, report.get("edges") or []):
+            node = nodes[nid]
             config = dict(node.default_config or {})
             for edge in report.get("edges") or []:
                 if str(edge.get("to")) != nid or not edge.get("to_port"):
@@ -213,6 +252,16 @@ def create_run(db: Session, user, template, report: dict, zf: zipfile.ZipFile) -
                     config[edge["to_port"]] = next(iter(src.values()))
 
             step = steps.get(nid)
+            if step and step.get("kind") == "source":
+                # The runner reports no outputs for a source (an image folder,
+                # a model, a design-time step like smart_labeler): expose its
+                # configured path on its ports as workflows._source_node_outputs
+                # does, or every wire it feeds resolves to nothing.
+                port_names = [p.port_name for p in db.query(StepTypePort).filter(
+                    StepTypePort.step_type_key == node.step_type_key,
+                    StepTypePort.direction == "output",
+                ).all()]
+                outputs[nid] = source_outputs(node.default_config, config, port_names)
             # Not in the report: the run stopped before reaching it.
             step_status = _STEP_STATUS.get(str((step or {}).get("status")), "pending") if step else "pending"
             row = RunStep(
@@ -254,6 +303,24 @@ def create_run(db: Session, user, template, report: dict, zf: zipfile.ZipFile) -
         shutil.rmtree(run_dir(run.run_id), ignore_errors=True)
         raise
     return run
+
+
+def _upstream_first(nodes: dict, edges: list) -> list[str]:
+    """Node ids ordered so each comes after everything wired into it. Anything
+    left over (a cycle, which the platform refuses anyway) goes last as-is."""
+    incoming = {nid: set() for nid in nodes}
+    for edge in edges:
+        src, dst = str(edge.get("from")), str(edge.get("to"))
+        if src in nodes and dst in nodes:
+            incoming[dst].add(src)
+    order: list[str] = []
+    while len(order) < len(nodes):
+        ready = [nid for nid in nodes if nid not in order and incoming[nid] <= set(order)]
+        if not ready:
+            order += [nid for nid in nodes if nid not in order]
+            break
+        order += ready
+    return order
 
 
 def _unpack(run_id: int, zf: zipfile.ZipFile) -> None:

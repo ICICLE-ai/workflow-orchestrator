@@ -126,10 +126,16 @@ def _get_json(path: str, headers: dict) -> dict | None:
 def _root_dir(sys_id: str, headers: dict) -> str | None:
     """The system's rootDir — Tapis paths are relative to it — or None when it
     isn't a plain absolute path (e.g. still holds a ${HOST_EVAL(...)} macro)."""
+    # Only a successful read is cached: a failure (expired token, an app or
+    # system not yet shared) would otherwise stick for the life of the process
+    # and quietly turn every later bind back into a copy. A failure is also
+    # "unknown", not "/": a guessed root binds a host path that isn't there.
     if sys_id not in _system_cache:
         result = _get_json(f"/v3/systems/{sys_id}", headers)
-        _system_cache[sys_id] = (result or {}).get("rootDir") if result is not None else None
-    root = _system_cache[sys_id] or "/"
+        if result is None:
+            return None
+        _system_cache[sys_id] = result.get("rootDir") or "/"
+    root = _system_cache[sys_id]
     if not root.startswith("/") or "$" in root:
         return None
     return root.rstrip("/")
@@ -139,7 +145,10 @@ def _app_def(app_id: str, version: str, headers: dict) -> dict | None:
     key = (app_id, version)
     if key not in _app_cache:
         path = f"/v3/apps/{app_id}/{version}" if version else f"/v3/apps/{app_id}"
-        _app_cache[key] = _get_json(path, headers)
+        result = _get_json(path, headers)
+        if result is None:
+            return None  # not cached: see _root_dir
+        _app_cache[key] = result
     return _app_cache[key]
 
 
@@ -201,6 +210,53 @@ def _add_app_images(rendered: dict, containers_dir: str, headers: dict) -> None:
 def _bindable_host_path(path: str) -> bool:
     # --bind splits on ',' and ':'; whitespace would split the containerArgs string.
     return not any(c in path for c in ",: \t\n")
+
+
+# Directories bound into every Tapis job's container on one exec system, given
+# as TAPIS paths on that system (what the Files API shows). The host path is
+# the system's rootDir + that path, looked up at submit time, so a rootDir that
+# isn't "/" (or changes) needs no edit here. Mounted at the same Tapis path in
+# the container. Only jobs submitted to that system get them; off-platform
+# bundles never go through here.
+EXEC_SYSTEM_BINDS: dict[str, list[str]] = {
+    "expanse-tapis-static": ["/demo/workflow/containers"],
+}
+
+
+@DBOS.step()
+def add_exec_system_binds(rendered: dict, run_id: int) -> dict:
+    """Append the exec system's EXEC_SYSTEM_BINDS to the job's containerArgs as
+    `--bind <rootDir><path>:<path>`. Skipped, with a log line, when the rootDir
+    can't be read: Apptainer fails a job whose bind source is missing, so no
+    bind is better than a guessed one. A DBOS step so the lookup is recorded,
+    not redone on recovery."""
+    exec_system = rendered.get("execSystemId") or ""
+    paths = EXEC_SYSTEM_BINDS.get(exec_system)
+    if not paths or not use_real_tapis():
+        return rendered
+    try:
+        headers = {"X-Tapis-Token": _require_run_token(run_id)}
+        root = _root_dir(exec_system, headers)
+        if root is None:
+            print(f"[bind_inputs] can't read rootDir of {exec_system} — not adding {paths}")
+            return rendered
+    except Exception as e:
+        print(f"[bind_inputs] {type(e).__name__} reading rootDir of {exec_system} — not adding {paths}")
+        return rendered
+
+    container_args = rendered.setdefault("parameterSet", {}).setdefault("containerArgs", [])
+    bound_dests = {dst for _, dst in parse_binds(container_args)}
+    for path in paths:
+        path = "/" + path.strip("/")
+        host = f"{root}{path}"
+        if path in bound_dests:  # the step binds something there itself
+            continue
+        if not _bindable_host_path(host):
+            print(f"[bind_inputs] {host!r} can't be expressed in --bind — skipped")
+            continue
+        container_args.append({"name": f"bind {path}", "arg": f"--bind {host}:{path}"})
+        print(f"[bind_inputs] {exec_system}: --bind {host}:{path}")
+    return rendered
 
 
 @DBOS.step()
@@ -285,6 +341,7 @@ def _localize(rendered: dict, run_id: int, opted_out: set, containers_dir: str) 
             continue
         root = _root_dir(sys_id, headers)
         if root is None:
+            print(f"[bind_inputs] '{name}': rootDir of {sys_id} unreadable or not a plain path — staging")
             continue
         host_src = f"{root}{path}".rstrip("/")
         if name in app_inputs:

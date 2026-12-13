@@ -439,9 +439,9 @@ config:
 | Key | Default | Effect |
 | --- | --- | --- |
 | `nodeCount` | 1 | Overrides the rendered job spec |
-| `coresPerNode` | 8 | ” |
-| `memoryMB` | 800 | ” |
-| `maxMinutes` | 30 | ” |
+| `coresPerNode` | 2 | ” |
+| `memoryMB` | 16000 | ” |
+| `maxMinutes` | 45 | ” |
 | `gpus` | 0 (1 for a `resources.gpu` step) | Becomes a `-G <n>` schedulerOption; `0` drops it |
 | `execSystem` | `"expanse-tapis-static"` | Empty = inherit the run's target |
 | `execQueue` | `"tapisShared"` (`"tapisGPUShared"` for a `resources.gpu` step) | ” |

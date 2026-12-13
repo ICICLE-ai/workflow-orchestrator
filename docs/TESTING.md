@@ -53,7 +53,7 @@ intended direction so that contributions do not each pick a different tool.
 | Area | Intended tooling | Scope | Status |
 | --- | --- | --- | --- |
 | Backend (`backend/`) | pytest | Pure helpers first (port resolution, `step.json` parsing, payload rendering), then route-level tests through FastAPI's `TestClient` against a disposable database. | Not yet in effect — no test framework is installed. |
-| Backend job scripts (`jobs/`) | pytest | The pure helpers inside each job's Python entrypoint. These files are not even compiled by CI today. | Not yet in effect. |
+| Backend job scripts (`jobs/`) | pytest | The pure helpers inside each job's Python entrypoint. These files are not even compiled by CI today. | Partly: a few jobs have standalone check scripts (see [Job script checks](#job-script-checks)), run by hand, not by CI. |
 | Frontend (`frontend/`) | Vitest + React Testing Library | Hooks and non-canvas components; canvas behaviour is likely to stay manual for longer. | Not yet in effect. |
 | Frontend end-to-end | Playwright | One happy-path run of build → configure → execute against a mock Tapis backend. | Not yet in effect. |
 | Frontend static typing | `npm run typecheck` (already present) | Already runs in CI, but with `continue-on-error: true` because of pre-existing errors. Becomes a blocking gate when the backlog reaches zero. | Present, not blocking. |
@@ -294,6 +294,22 @@ Read this list as the definition of what Level 2 and Level 3 exist to cover.
     reason above.
 13. **Documentation links are not checked.**
 
+### Job script checks
+
+Some jobs ship standalone check scripts. They aren't run by CI, so run them by
+hand when you change the job, and record the result in the pull request. Each
+needs the job's Python dependencies (geopandas; OpenCV for the camera check):
+
+| Job | Command (from the job's folder) | What it checks |
+| --- | --- | --- |
+| `jobs/generate_geopackage` | `python tests/test_generate_geopackage.py` | Spray levels, rates and volumes, the `spray_legend` table, refusals, and that old command lines still run. |
+| | `python tests/test_grid_alignment.py` | Two maps of the same flight can be compared cell by cell (fixed grid lattice, map extent, the layers and columns read). |
+| `jobs/flight_plan_generator` | `python tests/test_flight_plan.py` | Without rates the plan is identical to the committed script's (needs git); rates per level (`--level-rates`), volumes, tank refills, home point. |
+| `jobs/estimate_camera` | `python tests/test_gps_pipeline.py` | A synthetic flight: focal length within 2 %, yaw within 3°, mapped patches IoU ≥ 0.85. |
+
+After changing a job, rebuild and publish its image; see [Build and publish the
+job images](../HOW_TO_USE.md#build-and-publish-the-job-images-developers).
+
 ## Level 2 — manual functional verification
 
 Because Level 1 stops at "it builds and imports", manual verification is where
@@ -338,8 +354,12 @@ docker compose ps
 
 ### Backend image
 
+Build from the repo root. `--build-context runner=runner` bundles the current
+`runner/wf_runner` into the image (for *Deploy to my node* zips); without it the
+build falls back to the published runner image, which can be older.
+
 ```bash
-docker build -t harvest-backend backend/
+docker build --build-context runner=runner -t harvest-backend backend/
 
 # DB_HOST must be set: the default in db.py is localhost, which inside a
 # container is the container itself. host.docker.internal reaches the compose
@@ -352,6 +372,20 @@ The image installs from `pyproject.toml` and `uv.lock` with `uv sync --frozen`,
 **not** from `requirements.txt`, and runs `uvicorn main:app --host 0.0.0.0` as a
 non-root user — not `python main.py`, which binds `127.0.0.1` and would be
 unreachable from the host.
+
+To publish it for a server (most are `linux/amd64`, while Apple-silicon Macs
+build `arm64` by default):
+
+```bash
+echo $GITHUB_TOKEN | docker login ghcr.io -u <github-user> --password-stdin
+docker build --platform linux/amd64 --build-context runner=runner \
+  -t ghcr.io/icicle-ai/harvest-backend:<version> backend/
+docker push ghcr.io/icicle-ai/harvest-backend:<version>
+```
+
+`harvest-backend` is only the image's name. A new GHCR package is private until
+its visibility is changed. The step registry syncs from `backend/steps/` at
+startup, so a new image picks up changed step definitions without other steps.
 
 ### Frontend image
 

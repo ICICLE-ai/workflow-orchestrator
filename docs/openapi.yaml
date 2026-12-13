@@ -185,9 +185,42 @@ paths:
       - geospatial
       summary: Get Config
       description: "Generator/spray-mode config metadata for the step that produced this run's\nGeoPackage\
-        \ (generatorMode, sprayMode, levels, thresholds). A static\n'source_geopackage' node has no such\
-        \ fields \u2014 its config_schema has none of\nthese keys, so every value here comes back null."
+        \ (generatorMode, sprayMode, sprayMetric, levels, thresholds;\nsprayMetric 'area' makes the thresholds\
+        \ weed percentages). A static\n'source_geopackage' node has no such fields \u2014 its config_schema\
+        \ has none of\nthese keys, so every value here comes back null."
       operationId: get_config_api_pipeline_runs__run_id__geospatial_config_get
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Run Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '401':
+          description: "Not authenticated \u2014 no valid X-Tapis-Token or session cookie."
+        '404':
+          description: Not found, or not visible to the calling user.
+      security: *id001
+  /api/pipeline-runs/{run_id}/geospatial/legend:
+    get:
+      tags:
+      - geospatial
+      summary: Get Legend
+      description: "Spray legend (levels, thresholds, rates) and grid CRS/cell size, read\nfrom the GeoPackage\
+        \ itself \u2014 see _read_legend."
+      operationId: get_legend_api_pipeline_runs__run_id__geospatial_legend_get
       parameters:
       - name: run_id
         in: path
@@ -413,6 +446,34 @@ paths:
       - geospatial-preview
       summary: Preview Labels
       operationId: preview_labels_api_geospatial_preview_labels_get
+      parameters:
+      - name: uri
+        in: query
+        required: true
+        schema:
+          type: string
+          title: Uri
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '401':
+          description: "Not authenticated \u2014 no valid X-Tapis-Token or session cookie."
+      security: *id001
+  /api/geospatial-preview/legend:
+    get:
+      tags:
+      - geospatial-preview
+      summary: Preview Legend
+      operationId: preview_legend_api_geospatial_preview_legend_get
       parameters:
       - name: uri
         in: query
@@ -1356,6 +1417,56 @@ paths:
         schema:
           type: integer
           title: Template Version Id
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+              - $ref: '#/components/schemas/CloneRequest'
+              - type: 'null'
+              title: Body
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '401':
+          description: "Not authenticated \u2014 no valid X-Tapis-Token or session cookie."
+        '404':
+          description: Not found, or not visible to the calling user.
+      tags:
+      - workflow-templates
+      security: *id001
+  /api/workflow-templates/{template_id}:
+    delete:
+      summary: Delete Template
+      description: "Delete a template the caller owns: every version, its nodes, edges,\ntriggers, shares\
+        \ and saved run/deploy settings.\n\nRuns point at a version's rows, so a template with run history\
+        \ is only\ndeleted with `delete_runs=true`, which deletes those runs too (the UI asks\nfirst).\
+        \ Refused (409) while any of its runs is still in progress, and when\nother users have runs of\
+        \ it \u2014 deleting the template would wipe their history."
+      operationId: delete_template_api_workflow_templates__template_id__delete
+      parameters:
+      - name: template_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Template Id
+      - name: delete_runs
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Delete Runs
       responses:
         '200':
           description: Successful Response
@@ -1406,14 +1517,66 @@ paths:
 
         step''s status, log tail and small output files, viewable on the run page.
 
-        Importing the same package again returns the run it already created.'
+        Importing the same package again returns the run it already created.
+
+
+        `node_system` (optional): the Tapis system the node''s filesystem is on.
+
+        Outputs too large to pack keep their node path; with this they become
+
+        tapis:// URIs on that system, so panels can still read them.'
       operationId: import_local_run_api_pipeline_runs_import_local_post
+      parameters:
+      - name: node_system
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Node System
       responses:
         '200':
           description: Successful Response
           content:
             application/json:
               schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '401':
+          description: "Not authenticated \u2014 no valid X-Tapis-Token or session cookie."
+      security: *id001
+  /api/pipeline-runs/import-tapis:
+    post:
+      tags:
+      - pipeline-runs
+      summary: Import Tapis Run
+      description: 'Same as import-local, but the package is read from a Tapis system and path
+
+        (as the current user) instead of being uploaded from the browser.'
+      operationId: import_tapis_run_api_pipeline_runs_import_tapis_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TapisImportRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
         '401':
           description: "Not authenticated \u2014 no valid X-Tapis-Token or session cookie."
       security: *id001
@@ -2785,6 +2948,15 @@ paths:
       security: *id001
 components:
   schemas:
+    CloneRequest:
+      properties:
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+      type: object
+      title: CloneRequest
     ConvertRequest:
       properties:
         from_format:
@@ -3181,6 +3353,24 @@ components:
       - path
       - content
       title: TapisFileWrite
+    TapisImportRequest:
+      properties:
+        system:
+          type: string
+          title: System
+        path:
+          type: string
+          title: Path
+        node_system:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Node System
+      type: object
+      required:
+      - system
+      - path
+      title: TapisImportRequest
     TapisLoc:
       properties:
         system:

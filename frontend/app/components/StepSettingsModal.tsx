@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal, Stack, Group, Button } from "@mantine/core";
 import type { StepMeta, ConnectedInput } from "../pages/types";
 import { getStepPanel } from "../pages/registry";
@@ -70,6 +70,19 @@ export default function StepSettingsModal({
 
   const handleSave = () => onSave(config);
 
+  // A panel can hold the footer's Save (StepPanelProps.setBeforeSave), e.g. the
+  // preprocess studio asking where to write operations.json first. Only the
+  // footer button goes through it; the panel's own onSave() call doesn't, so
+  // the panel can finish saving once it has what it needed.
+  const beforeSaveRef = useRef<(() => boolean) | null>(null);
+  const setBeforeSave = useCallback((guard: (() => boolean) | null) => {
+    beforeSaveRef.current = guard;
+  }, []);
+  const requestSave = () => {
+    if (beforeSaveRef.current && !beforeSaveRef.current()) return;
+    handleSave();
+  };
+
   // Every custom panel in the app renders through here (the gear icon on a node
   // and the run page's node click are the only two call sites), so one boundary
   // covers all of them — including any panel added to registry.ts later. A crash
@@ -86,6 +99,7 @@ export default function StepSettingsModal({
         connectedInputs={connectedInputs}
         runId={runId}
         onSave={handleSave}
+        setBeforeSave={setBeforeSave}
         onClose={onClose}
       />
     </PanelErrorBoundary>
@@ -129,7 +143,7 @@ export default function StepSettingsModal({
           ) : (
             <>
               <Button variant="default" onClick={onClose}>Cancel</Button>
-              <Button onClick={handleSave}>Save &amp; Close</Button>
+              <Button onClick={requestSave}>Save &amp; Close</Button>
             </>
           )}
         </Group>
@@ -147,7 +161,7 @@ export default function StepSettingsModal({
           ) : (
             <>
               <Button variant="default" onClick={onClose}>Cancel</Button>
-              <Button onClick={handleSave}>Save Configuration</Button>
+              <Button onClick={requestSave}>Save Configuration</Button>
             </>
           )}
         </Group>

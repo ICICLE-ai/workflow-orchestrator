@@ -78,9 +78,12 @@ print('Pillow', Image.__version__, 'EXIF/GPS tables OK.')
     exec python3 generate_geopackage.py "$@"
 
 %help
-    Converts drone detection results (JSON) + source imagery (EXIF GPS) into a
-    GeoPackage with three layers: detections (points), spray_zones (grid
-    polygons with a spray decision) and farm_boundary (convex hull).
+    Converts drone detection results (JSON) + per-image camera metadata (EXIF,
+    XMP, a CSV or the filename) into a GeoPackage: detections, spray_zones and
+    farm_boundary as in v1, plus spray_area, no_spray_area and image_footprints,
+    and <outdir>/geolocation_report.csv. Defaults are v1 behaviour; add
+    --geolocation auto --boundary-mode auto for the camera-ray model and the
+    flown-area boundary. See README.md.
 
     Build:
         apptainer build generate_geopackage.sif generate_geopackage.def
@@ -101,12 +104,12 @@ print('Pillow', Image.__version__, 'EXIF/GPS tables OK.')
             --score-threshold 0.3 \
             --class-filter weed
 
-    Output: <outdir>/output.gpkg
+    Output: <outdir>/output.gpkg, <outdir>/geolocation_report.csv
 
     CPU only -- do not pass --nv.
 
 %labels
     Maintainer "Brijesh Nanda <brundayogananda.1@osu.edu>"
-    Version "1.0"
+    Version "2.0"
     Appname "Geo Post-Processing"
-    Description "Drone detections JSON + EXIF GPS -> GeoPackage (detections, spray_zones, farm_boundary)"
+    Description "Drone detections JSON + camera metadata -> GeoPackage (detections, spray zones/areas, boundary, image footprints)"

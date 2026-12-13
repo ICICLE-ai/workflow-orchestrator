@@ -29,7 +29,7 @@ from engine.transactions import (
 from engine.tapis import TapisV3, copy_tapis_path, resolve_latest_file, use_real_tapis
 from engine import inline_steps
 from engine import job_spec
-from engine.bind_inputs import localize_file_inputs
+from engine.bind_inputs import EXEC_SYSTEM_BINDS, add_exec_system_binds, localize_file_inputs
 from engine import secrets as secrets_store
 from engine import single_job
 
@@ -122,6 +122,12 @@ def _source_node_outputs(run_id: int, node_key: str, node_config: dict, resolved
     fileInputs, the geospatial resource's URI parser, ...) sees the same
     tapis://system/path shape a job step's own outputs use.
     """
+    return source_outputs(node_config, resolved, [p["name"] for p in get_node_output_ports(node_key)])
+
+
+def source_outputs(node_config: dict, resolved: dict, port_names: list) -> dict:
+    """The pure part of _source_node_outputs, shared with engine/local_import.py
+    so an imported run resolves a source node's wires the same way."""
     from engine.local_bundle import NODE_LOCAL_SYSTEM
 
     path = (node_config or {}).get("path", "")
@@ -131,8 +137,7 @@ def _source_node_outputs(run_id: int, node_key: str, node_config: dict, resolved
     if system and system != NODE_LOCAL_SYSTEM and path and "://" not in path:
         path = f"tapis://{system}/{path.lstrip('/')}"
     outputs = {"path": path}
-    for port in get_node_output_ports(node_key):
-        name = port["name"]
+    for name in port_names:
         outputs[name] = resolved[name] if name in resolved else path
     return outputs
 
@@ -342,6 +347,15 @@ def execute_node_workflow(node_key: str, run_id: int, orchestrator_workflow_id: 
         # are still staged.
         rendered = localize_file_inputs(rendered, run_id, ctx.get("containers_dir"),
                                         stage_files=ctx.get("stage_files", False))
+        # Fixed per-system binds (/demo/workflow/containers on
+        # expanse-tapis-static), resolved against the system's rootDir. Added
+        # whether or not the run stages files: they aren't inputs but paths the
+        # job itself expects to find. Only
+        # called for a system that has some: it's a DBOS step, and adding a
+        # step to every job would change the recorded step order that runs
+        # in progress on other systems are replayed against after a restart.
+        if rendered.get("execSystemId") in EXEC_SYSTEM_BINDS:
+            rendered = add_exec_system_binds(rendered, run_id)
         # No archive fields in the job: outputs stay in the job's own output dir
         # and downstream steps read (bind) them from there; a sink copies one
         # out when the user wants it kept. Tapis then takes the archive target
