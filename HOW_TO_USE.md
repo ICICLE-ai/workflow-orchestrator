@@ -318,13 +318,15 @@ The dialog has three steps.
 1. **Node:** pick the Tapis system your machine belongs to (e.g. `pitzer-tapis`).
    If it isn't on Tapis, pick **Other (my own machine)** and give it a name, like
    `lab-gpu-01`.
+
+   ![Node picker](./docs/images/users_node/my_node_path_field.png)
+
 2. **My data is at the same paths as on the platform:** leave this **on** when
    your machine can see the same folders the workflow uses, for example a node on
    the same cluster. Turn it off only if you've copied the data somewhere else;
    then choose that folder as the **Data root**.
 3. **Work dir:** the folder where results are written. It's created if it doesn't
    exist.
-
 
 Your choices are saved for this workflow (you'll see *Saved for this workflow ✓*),
 so they're filled in next time, on any browser, and for new versions.
@@ -344,13 +346,13 @@ Pick a tab and follow its numbered steps. Every command has a copy button.
 | --- | --- |
 | **Apptainer** | Your machine has Apptainer, which most HPC clusters do. Recommended on HPC. |
 | **Docker** | Your machine has Docker and allows privileged containers. |
+| **Offline zip** | Your machine has no network access. Download the zip here and copy it over. |
 
 Neither installed yet? Step 1 on the Docker and Apptainer tabs gives a command
 to check, and **Not installed? How to install** shows the install commands for
 your OS: Ubuntu, Debian, RHEL/Rocky/Alma, Fedora, macOS/Windows, an HPC
 cluster's `module load`, or an Apptainer install that needs no root. The zip's
 README has the same commands under "Before you start".
-| **Offline zip** | Your machine has no network access. Download the zip here and copy it over. |
 
 On the machine, the steps are the same for both Docker and Apptainer:
 
@@ -379,8 +381,40 @@ Tips:
   `bundle.json`, then run again.
 - **Credentials:** if the workflow needs any (e.g. `HF_TOKEN`), the dialog shows
   an `export` step. They are never stored in the download.
-- **Results** go into the work dir: one folder per step, plus a
-  `run-<id>-report.json` summary.
+- **Results** go into the work dir: one folder per step, a
+  `run-<id>-report.json` summary, and `run-<id>-report.zip`, the package you
+  import into the app (next section).
+
+### See the run in the app
+
+Every run, failed ones included, ends by writing `run-<id>-report.zip` to the
+work dir. Import it to see the run in **Past Runs**, on its canvas, with each
+step's status, log and results panels.
+
+1. Open **Runs** and click **Import local run**.
+
+   ![Import local run button on Past Runs](./docs/images/past_runs_import.png)
+
+2. Choose where the zip is:
+   - **From a Tapis path:** pick the Tapis system and give the zip's full path
+     (it starts with `/`), or click **Browse**. Use this when the run was on an
+     HPC node.
+   - **Upload from this computer:** pick the zip from your computer. Use this
+     when the node isn't on Tapis.
+3. **Tapis system the node's files are on** (optional): large outputs, such as
+   `output.gpkg`, stay on the node instead of going into the zip. Name the
+   system here and the app opens them from there. From a Tapis path, it
+   defaults to the zip's system.
+4. Click **Import**.
+
+   ![Import a run from your node dialog](./docs/images/import_run_dialog.png)
+
+The run appears as an ordinary run of the template version you deployed,
+marked **local** with the node's hostname. Importing the same zip again opens
+the run it already created. An imported run can't be resumed or re-run from the
+app, because its outputs are on your node: run it again there and import the
+new zip. What the zip holds, and how to change its size limits, is in
+[docs/local-deployment.md](./docs/local-deployment.md#viewing-the-run-on-the-platform).
 
 ---
 
@@ -467,6 +501,22 @@ Both lists have a search box, a filter and a sort order:
 | **Past Runs** | workflow name or run number | status | newest or oldest, name (A–Z, Z–A) |
 
 ![Templates search, filter and sort](./docs/images/templates_search_filter.png)
+
+## Duplicate or delete a template
+
+Both are in the **⋯** menu on a template's card in the Templates list.
+
+![Duplicate and Delete in the template menu](./docs/images/template_actions_menu.png)
+
+- **Duplicate** works on any template you can see, including ones shared with
+  you. Give the copy a name (it defaults to *name* (copy)) and click
+  **Duplicate**. The copy is a new private template you own, made from the latest
+  version with every step and setting. Runs and sharing are not copied.
+- **Delete** appears only on templates you own. It deletes the template and all
+  its versions, and can't be undone. If the template has runs, the dialog says
+  how many and the button becomes **Delete template and N runs**. Those runs
+  are deleted too, with their step history, logs and imported files. Outputs on
+  Tapis storage are not touched.
 
 ## Share a workflow
 
@@ -756,6 +806,8 @@ queue wait is usually longer than the compute.
 **Run workflow → Run type → Single job** submits the entire pipeline as ONE Tapis
 job instead. The steps run one after another inside a single allocation, so there
 is one queue wait for the whole workflow.
+
+![Single job run type](./docs/images/single_job_panel.png)
 
 ### How the one job is sized
 
